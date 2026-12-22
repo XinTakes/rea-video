@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from .classify import LABEL_ZH
 from .i18n import LangDict, T, join, semi
+from .util import as_rows
 
 KIND_ZH = LangDict({"person": "真人", "animal": "动物", "cartoon": "卡通形象", "avatar": "数字人", "product": "商品", "other": "其他"},
                    en={"person": "person", "animal": "animal", "cartoon": "cartoon character", "avatar": "digital avatar", "product": "product", "other": "other"})
@@ -38,18 +39,18 @@ def clean_cast(raw) -> dict:
     if not isinstance(raw, dict):
         return {}
     chars, scenes, props = [], [], []
-    for i, c in enumerate(raw.get("characters") or []):
+    for i, c in enumerate(as_rows(raw.get("characters"))):
         if not isinstance(c, dict) or not (_s(c, "name") or _s(c, "look")):
             continue
         kind = c.get("kind") if c.get("kind") in _KINDS else "other"
         chars.append({"id": _s(c, "id", 8) or chr(ord("A") + len(chars)), "name": _s(c, "name", 40), "kind": kind,
                       "look": _s(c, "look", 300), "role": _s(c, "role", 80), "voice": _s(c, "voice", 80), "shots": _shots(c.get("shots"))})
-    for sc in raw.get("scenes") or []:
+    for sc in as_rows(raw.get("scenes")):
         if not isinstance(sc, dict) or not (_s(sc, "where") or _s(sc, "look")):
             continue
         scenes.append({"id": _s(sc, "id", 8) or f"S{len(scenes) + 1}", "where": _s(sc, "where", 80), "when": _s(sc, "when", 40),
                        "look": _s(sc, "look", 200), "shots": _shots(sc.get("shots"))})
-    for p in raw.get("props") or []:
+    for p in as_rows(raw.get("props")):
         if not isinstance(p, dict) or not _s(p, "name"):
             continue
         props.append({"name": _s(p, "name", 60), "note": _s(p, "note", 160), "shots": _shots(p.get("shots"))})

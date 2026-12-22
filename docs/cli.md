@@ -119,10 +119,10 @@ rea-video capsule-draft out/ref/breakdown.json --capsule-root $CC --capsule-name
 | `eval labels.yaml` | 在带标注的样本上评测准确率和切点 F1 |
 | `capsule breakdown.json` | 导出 capsule-cinema 的视频分析 JSON |
 | `models [ID]` | 列出能力地图里的生成模型；带 id 时打印这个模型的提示词写法和关键帧要求（`models keyframes` 是关键帧通用做法）；`~/.rea-video/capabilities/models/*.yaml` 里补充的模型也会列出 |
-| `plan OUT_DIR [--model ID] [--generate ai\|all]` | 按复刻意图 `remake/intent.yaml`（模型、整条重做还是只做 AI 镜头、换什么）出报告第二部分：生成单元、每次喂什么、提示词草稿和方案检查；`remake/prompts.json` 里按模型写好的最终提示词会做格式检查；拆解结果不变 |
+| `plan OUT_DIR [--model ID] [--generate ai\|all] [--strategy auto\|edit\|remix\|keyframes\|frames\|text] [--rewrite-prompts]` | 按复刻意图 `remake/intent.yaml`（模型、整条重做还是只做 AI 镜头、换什么）出报告第二部分：生成单元、每次喂什么、提示词草稿和方案检查；`remake/prompts.json` 里按模型写好的最终提示词会做格式检查；`--strategy` 指定喂给模型的方式（默认按模型能力自动选）；`--rewrite-prompts` 用配置好的大模型按所选模型的写法重写提示词；拆解结果不变 |
 | `remake-plan` | 把方案里的生成单元写成任务和交接文件 |
 | `remake` / `assemble` | 转交 capsule-cinema 拼回成片并验收 |
-| `remake-run JOBS [--dry-run] [--only G2\|2,5\|shot_002] [--capsule-root]` | 转交 capsule-cinema 执行复刻任务（会计费）；有任务没生成出视频时退出码非 0 |
+| `remake-run JOBS [--dry-run] [--only G2\|2,5\|shot_002] [--force] [--capsule-root]` | 转交 capsule-cinema 执行复刻任务（会计费）；已有视频、参数没变的任务会跳过，`--force` 重新生成；有任务没生成出视频时退出码非 0 |
 | `capsule-draft breakdown.json` | 生成 capsule-cinema 胶囊草稿 |
 
 ## 工作流（设计目标；目前完成到拆解和 AI 镜头复刻）

@@ -678,7 +678,7 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
             from . import gemini
 
             if gemini.configured():
-                mclient = gemini.GeminiClient()
+                mclient = gemini.GeminiClient(cache_dir=vlm_cache(out))
         _moments(breakdown, out, track, stem_info, mclient)
     if memory:
         from .memory import reapply
@@ -926,6 +926,10 @@ def _vlm_gate(rec: dict, vprobs: dict | None, vctx: dict, prov: dict | None = No
     # only measured "rendered texture", which is the part the reader cannot see wrong (particle explainer #5 / #21:
     # tools 3D then AI, reader code render)
     same_group = group_of(v) == group_of(d) == "rendered"
+    # AI video vs avatar: frame-rate and container evidence proves "generated", which both are, so it cannot hold the
+    # subtype against an agent that looked at the frames
+    if rec.get("review") and not rec.get("vlm") and group_of(v) == group_of(d) == "generated":
+        return vprobs
     # an agent review is the only reader: it looked at the frames with the tools' evidence beside it and the rules in
     # SKILL.md, so it may pick a label outside the tools' top two (eval daihuo: a camera filming a real phone reads
     # as 3D / code render after a transcode, tools 40% / agent 97.5%). Hard frame-rate evidence below still wins.

@@ -142,7 +142,7 @@ def vlm_note(info: dict, review: dict | None = None) -> str:
 
     base = _vlm_note(info)
     if review and review.get("shots"):
-        seen = T("由 {by} 看图复核 {n}/{of} 个镜头，已并入结论", "{by} reviewed {n}/{of} shots by eye; merged into the verdict",
+        seen = T("由 {by} 看图复核 {n}/{of} 个镜头", "{by} reviewed {n}/{of} shots by eye",
                  by=review.get("by", "agent"), n=review["shots"], of=review.get("of", "?"))
         return seen if (info.get("status") or "off") == "off" else f"{base.split(semi())[0]}{semi()}{seen}"
     return base
@@ -696,7 +696,7 @@ def _video_reader(cache_dir: Path | None):
     if name == "gemini":
         if not gemini.configured():
             raise ValueError("REA_VLM_VIDEO_READER=gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY)")
-        return gemini.GeminiClient()
+        return gemini.GeminiClient(cache_dir=cache_dir)
     raise ValueError(f"REA_VLM_VIDEO_READER must be agy, claude or gemini, got {name!r}")
 
 
@@ -727,4 +727,4 @@ def make_client(cache_dir: Path | None = None):
     cfg = VLMConfig.from_env()
     if cfg is not None:
         return VLMClient(cfg, cache_dir)
-    return gemini.GeminiClient() if gemini.configured() else None
+    return gemini.GeminiClient(cache_dir=cache_dir) if gemini.configured() else None

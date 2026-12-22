@@ -64,6 +64,7 @@ HELP = {
     "remake-run.capsule_root": "must match remake-plan; same default as remake-plan",
     "remake-run.dry_run": "list jobs and parameters without calling a model",
     "remake-run.only": "run only these shots (comma-separated)",
+    "remake-run.force": "also make jobs again that already have a video for the same request (billed again)",
     "remake-run.python": "capsule-cinema Python; defaults to $CAPSULE_CINEMA_PYTHON or <capsule-root>/.venv/bin/python",
     "capsule-draft": "draft a capsule-cinema capsule from a breakdown",
     "capsule-draft.capsule_root": _CAPSULE_ROOT,

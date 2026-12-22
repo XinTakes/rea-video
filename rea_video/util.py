@@ -55,7 +55,7 @@ def dumps_rows(data: dict) -> str:
 
 
 def read_json(path: Path) -> Any:
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(Path(path).read_text(encoding="utf-8-sig"))  # Windows editors may save answers with a BOM
     return _local_breakdown(data, Path(path).parent) if Path(path).name == BREAKDOWN else data
 
 
@@ -251,7 +251,7 @@ def load_env_files(paths: Iterable[str | Path]) -> list[str]:
         p = Path(raw).expanduser()
         if not p.is_file():
             continue
-        for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in p.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -263,6 +263,13 @@ def load_env_files(paths: Iterable[str | Path]) -> list[str]:
                 os.environ[key] = _env_value(value)
         loaded.append(str(p))
     return loaded
+
+
+def as_rows(value) -> list:
+    """A list field of the answers file. An agent sometimes writes a single item without the list; anything else is empty."""
+    if isinstance(value, list):
+        return value
+    return [value] if isinstance(value, dict) or (isinstance(value, str) and value.strip()) else []
 
 
 def fmt_time(seconds: float) -> str:

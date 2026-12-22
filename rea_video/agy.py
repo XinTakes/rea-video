@@ -94,7 +94,7 @@ class AgyClient:
                         run = subprocess.run(
                             [self.bin, "-p", ask, "--output-format", "json", "--model", self.model, "--sandbox",
                              "--print-timeout", f"{int(self.timeout)}s"],
-                            cwd=tmp, capture_output=True, text=True, timeout=self.timeout + 60,
+                            cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=self.timeout + 60,
                         )
                     except subprocess.TimeoutExpired:
                         last = f"agy took longer than {int(self.timeout)} s"

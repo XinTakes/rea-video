@@ -9,8 +9,11 @@ the machine.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -35,7 +38,23 @@ def configured() -> bool:
 
 
 class GeminiError(RuntimeError):
-    pass
+    wait: float | None = None  # seconds before the same request is worth sending again; None: it would fail again
+
+
+RETRIES = 2  # more tries of a request the service was too busy for
+MAX_WAIT = 60.0
+
+
+def _busy_wait(code: int, headers, body: str) -> float | None:
+    """How long to wait after a rate limit or a server error, or None when waiting does not help."""
+    if code not in (429, 500, 502, 503, 504) or "PerDay" in body:  # a daily quota does not come back within a run
+        return None
+    said = re.search(r'"retryDelay":\s*"([\d.]+)s"', body)
+    try:
+        wait = float(said.group(1) if said else (headers.get("Retry-After") if headers else None) or 5)
+    except ValueError:  # Retry-After may be a date
+        wait = 5.0
+    return min(max(wait, 1.0), MAX_WAIT)
 
 
 class GeminiClient:
@@ -44,13 +63,17 @@ class GeminiClient:
 
     media = "both"  # watches the clip with its sound and reads the key frames
 
-    def __init__(self, model: str | None = None, key: str | None = None, timeout: float = 600.0):
+    def __init__(self, model: str | None = None, key: str | None = None, timeout: float = 600.0,
+                 cache_dir: Path | None = None):
         self.key = key or api_key()
         if not self.key:
             raise GeminiError("GEMINI_API_KEY is not set")
         self.model = model or os.getenv("REA_GEMINI_MODEL", "") or DEFAULT_MODEL
         self.timeout = timeout
         self.models = [self.model]
+        self.cache_dir = Path(cache_dir) if cache_dir else None
+        if self.cache_dir:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def describe(self) -> str:
         return f"Gemini {self.model}"
@@ -62,8 +85,33 @@ class GeminiClient:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return dict(r.headers), r.read()
         except urllib.error.HTTPError as exc:
-            body = exc.read()[:300].decode("utf-8", "replace")
-            raise GeminiError(f"HTTP {exc.code}: {body}") from None
+            body = exc.read().decode("utf-8", "replace")
+            err = GeminiError(f"HTTP {exc.code}: {body[:300]}")
+            err.wait = _busy_wait(exc.code, exc.headers, body)
+            raise err from None
+
+    def _generate(self, body: dict) -> bytes:
+        """One answer, asked again after a wait when the service is rate-limited or briefly down."""
+        for left in range(RETRIES, -1, -1):
+            try:
+                return self._call("POST", f"{API}/v1beta/models/{self.model}:generateContent", json.dumps(body).encode(),
+                                  {"Content-Type": "application/json"}, timeout=self.timeout)[1]
+            except GeminiError as exc:
+                if exc.wait is None or not left:
+                    raise
+                LOG.warning("Gemini is busy (%s); asking again in %.0f s", str(exc)[:80], exc.wait)
+                time.sleep(exc.wait)
+        raise AssertionError("unreachable")
+
+    def _cache_file(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int) -> Path | None:
+        if not self.cache_dir:
+            return None
+        h = hashlib.sha1(json.dumps({"prompt": prompt, "reader": "gemini", "model": self.model, "max_tokens": max_tokens,
+                                     "fps": CLIP_FPS}, ensure_ascii=False).encode())
+        for p, mime in media:
+            h.update(mime.encode())
+            h.update(hashlib.sha1(Path(p).read_bytes()).digest())
+        return self.cache_dir / f"gemini_{h.hexdigest()}.json"
 
     def _upload(self, p: Path, mime: str, max_wait: float = 900.0) -> dict:
         size = p.stat().st_size
@@ -100,6 +148,23 @@ class GeminiClient:
             LOG.warning("could not delete %s from Gemini (%s); it expires within 48 hours", name, str(exc)[:80])
 
     def ask_json(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int = 4096) -> dict:
+        """The answer, from the cache when the same question about the same files was answered before."""
+        cached = self._cache_file(prompt, media, max_tokens)
+        if cached and cached.is_file():
+            try:
+                got = json.loads(cached.read_text(encoding="utf-8"))
+                if isinstance(got, dict):
+                    return got
+            except (OSError, ValueError):
+                pass  # a half-written file from an interrupted run: ask again
+        out = self._ask(prompt, media, max_tokens)
+        if cached:
+            tmp = cached.with_name(f"{cached.name}.{os.getpid()}.{threading.get_ident()}.part")
+            tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(cached)
+        return out
+
+    def _ask(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int) -> dict:
         """An answer cut off at maxOutputTokens (finishReason MAX_TOKENS: thinking counts against the budget) is asked
         again with double the budget, up to REA_VLM_MAX_TOKENS, reusing the uploads; a cut-off reply that parsed is kept."""
         from .vlm import TruncatedAnswer, max_tokens_ceiling, parse_json
@@ -130,9 +195,7 @@ class GeminiClient:
             while True:
                 body = {"contents": [{"role": "user", "parts": parts}],
                         "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2, "responseMimeType": "application/json"}}
-                _, raw = self._call("POST", f"{API}/v1beta/models/{self.model}:generateContent", json.dumps(body).encode(),
-                                    {"Content-Type": "application/json"}, timeout=self.timeout)
-                data = json.loads(raw)
+                data = json.loads(self._generate(body))
                 cand = (data.get("candidates") or [{}])[0] if isinstance(data, dict) else {}
                 finish = str(cand.get("finishReason") or "") if isinstance(cand, dict) else ""
                 try:

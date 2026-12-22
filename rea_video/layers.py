@@ -350,7 +350,7 @@ def scene_frames(out: Path, every: float = 0.25, n_points: int = 4000, all_shots
             rec["enter"] = "morph" if scenes and scenes[-1]["shot"] == s.get("index") else "cut"
             scenes.append(rec)
     res = {"video": video, "every": every, "track_format": "t cx cy spread cover", "scenes": scenes}
-    write_json(fdir / "scenes.json", res)
+    write_json(fdir / "scenes.json", {**res, "video": Path(video).name})  # the package carries no local path
     return res
 
 

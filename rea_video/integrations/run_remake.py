@@ -172,6 +172,29 @@ def _video_path(res) -> str | None:
     return None
 
 
+def parse_only(text: str) -> tuple[set[int], set[str]]:
+    """--only as (shot numbers, units)."""
+    only, only_units = set(), set()
+    for x in text.split(","):
+        x = x.strip()
+        if not x:
+            continue
+        if re.fullmatch(r"G\d+", x, re.I):
+            only_units.add(x.upper())
+            continue
+        m = re.fullmatch(r"(?:shot_?)?0*(\d+)", x, re.I)
+        if not m:
+            sys.exit(f"--only 看不懂 {x!r}：写镜头序号（3）、镜头 id（shot_003）或生成单元（G2），逗号分隔")
+        only.add(int(m.group(1)))
+    return only, only_units
+
+
+def picked(job: dict, only: set[int], only_units: set[str]) -> bool:
+    if not (only or only_units):
+        return True
+    return job.get("unit") in only_units or bool(only & set(job.get("shots") or [job["shot"]]))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--jobs", required=True)
@@ -182,19 +205,7 @@ def main() -> None:
 
     jobs_path = Path(args.jobs).expanduser().resolve()
     spec = json.loads(jobs_path.read_text(encoding="utf-8"))
-    only, only_units = set(), set()
-    for x in args.only.split(","):
-        x = x.strip()
-        if not x:
-            continue
-        u = re.fullmatch(r"G\d+", x, re.I)
-        if u:
-            only_units.add(x.upper())
-            continue
-        m = re.fullmatch(r"(?:shot_?)?0*(\d+)", x, re.I)
-        if not m:
-            sys.exit(f"--only 看不懂 {x!r}：写镜头序号（3）、镜头 id（shot_003）或生成单元（G2），逗号分隔")
-        only.add(int(m.group(1)))
+    only, only_units = parse_only(args.only)
     results_path = jobs_path.with_name("results.json")
     results = json.loads(results_path.read_text(encoding="utf-8")) if results_path.is_file() else {"results": {}}
 
@@ -226,12 +237,7 @@ def main() -> None:
         except ValueError as exc:
             sys.exit(f"shot {j.get('shot')}: {exc}")
 
-    def picked(j: dict) -> bool:
-        if not (only or only_units):
-            return True
-        return j.get("unit") in only_units or bool(only & set(j.get("shots") or [j["shot"]]))
-
-    todo = [j for j in spec["jobs"] if j["executor"] == "capsule_cinema" and picked(j)]
+    todo = [j for j in spec["jobs"] if j["executor"] == "capsule_cinema" and picked(j, only, only_units)]
     if (only or only_units) and not todo:
         have = sorted(j["shot"] for j in spec["jobs"] if j["executor"] == "capsule_cinema")
         sys.exit(f"--only {args.only} 里没有需要生成的镜头；可生成的镜头序号：{have}")

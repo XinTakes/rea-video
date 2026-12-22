@@ -121,10 +121,10 @@ See [capsule-cinema.md](capsule-cinema.md).
 | `eval labels.yaml` | Measures accuracy and cut F1 on labeled samples |
 | `capsule breakdown.json` | Exports capsule-cinema's video analysis JSON |
 | `models [ID]` | Lists generation models in the capability map. With an id, prints that model's prompt format and key-frame requirements (`models keyframes` prints the general key-frame guide). Models added in `~/.rea-video/capabilities/models/*.yaml` are listed too |
-| `plan OUT_DIR [--model ID] [--generate ai\|all]` | Builds part two of the report from the remake intent `remake/intent.yaml` (model, whole video or AI shots only, what to swap): generation units, inputs per call, draft prompts and plan checks. Final per-model prompts in `remake/prompts.json` are format-checked. The breakdown itself doesn't change |
+| `plan OUT_DIR [--model ID] [--generate ai\|all] [--strategy auto\|edit\|remix\|keyframes\|frames\|text] [--rewrite-prompts]` | Builds part two of the report from the remake intent `remake/intent.yaml` (model, whole video or AI shots only, what to swap): generation units, inputs per call, draft prompts and plan checks. Final per-model prompts in `remake/prompts.json` are format-checked. `--strategy` picks what the model is given (default: whatever the model handles best); `--rewrite-prompts` rewrites the prompts in the chosen model's style with your configured VLM. The breakdown itself doesn't change |
 | `remake-plan` | Writes the plan's generation units as jobs and handoff files |
 | `remake` / `assemble` | Hand off to capsule-cinema to assemble the remake and check it |
-| `remake-run JOBS [--dry-run] [--only G2\|2,5\|shot_002] [--capsule-root]` | Hands remake jobs to capsule-cinema (billed). Exits non-zero if any job produced no video |
+| `remake-run JOBS [--dry-run] [--only G2\|2,5\|shot_002] [--force] [--capsule-root]` | Hands remake jobs to capsule-cinema (billed). Jobs that already have a video for the same request are skipped; `--force` makes them again. Exits non-zero if any job produced no video |
 | `capsule-draft breakdown.json` | Generates a capsule-cinema capsule draft |
 
 ## Pipeline

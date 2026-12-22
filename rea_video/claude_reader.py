@@ -189,7 +189,7 @@ class ClaudeClient:
                 with self._slots:
                     try:
                         run = subprocess.run(command, cwd=tmp, input=message, capture_output=True, text=True,
-                                             timeout=self.timeout)
+                                             encoding="utf-8", errors="replace", timeout=self.timeout)
                     except subprocess.TimeoutExpired:
                         last = f"claude took longer than {int(self.timeout)} s"
                         continue

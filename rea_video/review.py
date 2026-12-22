@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .i18n import T
 from .classify import LABEL_ZH, LABELS, top
+from .util import as_rows
 from . import aspects, narrative, performance
 from .narrative import ROLE_GUIDE
 from .vlm import SHOT_PROMPT, shot_hints
@@ -82,7 +83,7 @@ look 外观写到能据此再画出同一个角色、role 作用、voice 音色�
 props 道具 / 商品 / Logo（name、note、shots）；style 整体视觉风格与调色（必须写清四要素：渲染介质［如无描边 3D CG 光追硬表面 vs 2.5D 插画 vs 2D 平涂 vs 实拍］、核心材质肌理、光影反差比、景深散景 Bokeh/辉光 Bloom 等光学特征）。
 
 剪辑包装（tasks.packaging，有才做）：
-- stickers：工具找到的贴纸 / 动图 / 画中画，看 image（贴纸截图）和 frame_cmd 抽的帧，在答案 packaging.stickers 里填
+- stickers：工具找到的贴纸 / 动图 / 画中画，看 image（贴纸截图）和 frame_cmd（在报告目录里运行）抽的帧，在答案 packaging.stickers 里填
   is_overlay（true = 后期贴上去的；false = 画面本身的东西，例如 3D 里突然出现的物体）和 what（表情包 / GIF / emoji / 箭头 / 小窗里放的什么）。
 - text：工具分好类的花字 / 标题 / 文字标注，分错了就在 packaging.text 里填 kind（subtitle / huazi / title / label / counter / scene；counter 是跳动的数字）。
 - 工具漏掉的贴纸、动图，写进 packaging.missed：{{"t0": 秒, "t1": 秒, "what": "...", "where": "画面位置"}}。"""
@@ -127,7 +128,7 @@ def _priority(rec: dict, ctx: dict) -> tuple[str, list[str]]:
     return ("high" if why else "normal"), why
 
 
-def build_tasks(breakdown: dict, out_dir: str) -> tuple[dict, dict]:
+def build_tasks(breakdown: dict) -> tuple[dict, dict]:
     """-> (tasks, empty answer template)."""
     video = breakdown["source"]["path"]
     ctx = breakdown.get("video_context") or {}
@@ -183,7 +184,7 @@ def build_tasks(breakdown: dict, out_dir: str) -> tuple[dict, dict]:
         txt = [c for c in pack.get("text_cues", []) if c["kind"] not in ("subtitle",)]
         pk_tasks = {"stickers": [{"id": st["id"], "t0": st["t0"], "t1": st["t1"], "kind_zh": st["kind_zh"], "confidence": st.get("confidence"),
                                   "in_picture": bool(st.get("in_picture")), "image": st.get("image"), "bbox": st["bbox"],
-                                  "frame_cmd": _tiles_cmd(video, st["t0"], st["t1"], 0.25, f"{out_dir}/check_{st['id']}.jpg")}
+                                  "frame_cmd": _tiles_cmd(".", st["t0"], st["t1"], 0.25, f"check_{st['id']}.jpg")}
                                  for st in sts],
                     "text": [{"id": c["id"], "t0": c["t0"], "t1": c["t1"], "text": c["text"], "kind": c["kind"], "style": c.get("style_zh", "")}
                              for c in txt[:80]]}
@@ -273,7 +274,7 @@ def _clean(ans: dict) -> tuple[dict | None, str | None]:
     rep_in = ans.get("replication") if isinstance(ans.get("replication"), dict) else {}
     rep = {k: str(rep_in.get(k) or "").strip() for k in ("image_prompt", "video_prompt", "video_prompt_en", "motion_prompt", "motion_prompt_en") if str(rep_in.get(k) or "").strip()}
     assets = []
-    for e in ans.get("embedded_assets") or []:
+    for e in as_rows(ans.get("embedded_assets")):
         if isinstance(e, dict) and e.get("kind") in ASSET_KINDS:
             assets.append({"kind": e["kind"], "description": str(e.get("description", "")),
                            "is_real_material": bool(e.get("is_real_material", e["kind"] != "ai_image"))})
@@ -297,7 +298,7 @@ def _clean(ans: dict) -> tuple[dict | None, str | None]:
             # the words added in post (subtitles, styled text, labels), like the VLM's overlay_text: OCR text in the
             # shot that matches none of them is part of the picture (a filmed phone screen, a gift box)
             "overlay_text": [str(x) for x in ans["overlay_text"] if str(x).strip()] if isinstance(ans.get("overlay_text"), list) else None,
-            "ai_edits": [{"kind": e["kind"], "evidence": str(e.get("evidence", ""))} for e in (ans.get("ai_edits") or [])
+            "ai_edits": [{"kind": e["kind"], "evidence": str(e.get("evidence", ""))} for e in as_rows(ans.get("ai_edits"))
                          if isinstance(e, dict) and e.get("kind") in EDIT_KINDS]}, None
 
 
@@ -351,8 +352,8 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
         sticker_ids, text_ids = ({str(c["id"]) for c in rows if isinstance(c, dict) and "id" in c} if isinstance(rows, list) else set()
                                  for rows in (pk_data.get("stickers"), pk_data.get("text_cues")))
         clean_pk = {"stickers": {}, "text": {},
-                    "missed": [m for m in pk.get("missed") or [] if isinstance(m, dict) and "t0" in m], "by": by}
-        for a in pk.get("stickers") or []:
+                    "missed": [m for m in as_rows(pk.get("missed")) if isinstance(m, dict) and "t0" in m], "by": by}
+        for a in as_rows(pk.get("stickers")):
             if not isinstance(a, dict) or not isinstance(a.get("is_overlay"), bool):
                 continue
             if "id" not in a:
@@ -363,7 +364,7 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
                 problems.append(f"{aid}: 没有这个贴纸")
                 continue
             clean_pk["stickers"][aid] = {"is_overlay": bool(a["is_overlay"]), "what": str(a.get("what", ""))[:80]}
-        for a in pk.get("text") or []:
+        for a in as_rows(pk.get("text")):
             if not isinstance(a, dict) or a.get("kind") not in kinds:
                 continue
             if "id" not in a:
@@ -380,7 +381,7 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
     video_applied: list[str] = []
     st = answers.get("story") if isinstance(answers.get("story"), dict) else {}
     story = {"summary": str(st.get("summary") or "").strip()[:200], "hook": str(st.get("hook") or "").strip()[:200],
-             "highlights": [str(x).strip()[:200] for x in (st.get("highlights") or []) if str(x).strip()][:5]}
+             "highlights": [str(x).strip()[:200] for x in as_rows(st.get("highlights")) if str(x).strip()][:5]}
     if any(story.values()):
         story["by"] = by
         breakdown["review_story"] = story
