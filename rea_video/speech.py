@@ -182,7 +182,8 @@ def _by_speaker(stretches: list[tuple[float, np.ndarray]], turns: list[dict] | N
 def _sentences(start: float, end: float, text: str) -> list[dict]:
     """One spoken stretch as lines. A long stretch is split at sentence ends, each sentence given its share of
     the time by length: inside a stretch the times are an estimate, the stretch's own start and end are measured."""
-    parts = [p.strip() for p in re.split(r"(?<=[。！？!?])|(?<=\.)(?=\s)", text) if p and p.strip()]
+    # Keep adjacent sentence-ending marks together (e.g. ？！ or ?!).
+    parts = [p.strip() for p in re.split(r"(?<=[。！？!?])(?![。！？!?])|(?<=\.)(?=\s)", text) if p and p.strip()]
     if end - start <= MAX_SENTENCE_S:
         return [{"start": round(start, 2), "end": round(end, 2), "text": text}]
     if len(parts) < 2:  # one run-on sentence: break at commas into pieces of about MAX_SENTENCE_S
@@ -284,11 +285,11 @@ def transcribe(audio: str | Path, language: str | None = None, threads: int = 2,
 
 
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
-SCRIPT_OF = {"zh": "han", "yue": "han", "ja": "kana", "ko": "hangul", "en": "latin"}
+SCRIPT_OF = {"zh": "han", "yue": "han", "ja": "kana", "ko": "hangul", "en": "latin", "es": "latin", "bn": "bengali"}
 
 
 def _size(text: str) -> int:
-    """How much was said: CJK / kana / hangul characters, plus Latin-script words."""
+    """How much was said: CJK / kana / hangul characters, plus Latin- or Bengali-script words."""
     return len(CJK.findall(text)) + len(re.findall(r"[A-Za-z\u00c0-\u024f\u0980-\u09ff]+", CJK.sub(" ", text)))
 
 
@@ -299,6 +300,8 @@ def _script(text: str) -> str:
         return "hangul"
     if re.search(r"[\u3400-\u9fff]", text):
         return "han"
+    if re.search(r"[\u0980-\u09ff]", text):
+        return "bengali"
     return "latin"
 
 
