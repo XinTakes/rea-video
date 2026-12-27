@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,7 +26,7 @@ DEFAULT_MODEL = "gemini-4-neon-low"
 
 
 class AgyError(RuntimeError):
-    pass
+    signed_out = False  # the account cannot be used until the user signs in: asking again does not help
 
 
 def binary() -> str:
@@ -105,7 +106,12 @@ class AgyClient:
                     envelope = {}
                 text = str(envelope.get("response") or "") if isinstance(envelope, dict) else ""
                 if run.returncode != 0 or envelope.get("status") not in (None, "SUCCESS"):
-                    last = (run.stderr or run.stdout or f"exit {run.returncode}").strip()[-300:]
+                    said = (run.stderr or run.stdout or f"exit {run.returncode}").strip()
+                    if re.search(r"not eligible|accounts\.google\.com|sign(?:ing)?[ -]?in|log ?in|authenticat", said, re.I):
+                        err = AgyError(f"agy needs signing in: {re.sub(r'https?://\S+', '', said).strip()[:160]}")
+                        err.signed_out = True
+                        raise err
+                    last = said[-300:]
                     LOG.warning("agy attempt %d failed: %s", attempt + 1, last[:200])
                     continue
                 try:

@@ -7,11 +7,13 @@ gives a wrong pitch and a wrong level. Rate and pauses come from the line timing
 """
 from __future__ import annotations
 
+import math
 import re
 
 import numpy as np
 
 from .i18n import LangDict, T
+from .util import KANA_LETTERS
 
 FRAME_S, HOP_S = 0.04, 0.02
 SLOW, FAST = {"zh": 3.5, "en": 2.0, "bn": 1.3}, {"zh": 6.5, "en": 3.3, "bn": 2.1}  # characters / words per second (a Bengali word takes longer to say)
@@ -21,7 +23,7 @@ LOUD_DB, HIGH_ST, PAUSE_S = 4.0, 2.0, 0.6  # against the median line (same speak
 EMOTION = LangDict({"happy": "开心", "sad": "难过", "angry": "生气", "fearful": "害怕", "surprised": "惊讶", "disgusted": "厌恶"},
                    en={"happy": "happy", "sad": "sad", "angry": "angry", "fearful": "fearful", "surprised": "surprised",
                        "disgusted": "disgusted"})
-_CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
+_CJK = re.compile(rf"[{KANA_LETTERS}㐀-鿿가-힯]")
 
 
 def emotion_tag(raw) -> str:
@@ -72,16 +74,22 @@ def measure(x: np.ndarray | None, sr: int, lines: list[dict], pitch: bool = True
     prev_end = None
     for ln in lines:
         a, z = ln.get("start"), ln.get("end")
-        if not isinstance(a, (int, float)) or not isinstance(z, (int, float)) or z - a < 0.3:
+        if (not isinstance(a, (int, float)) or not isinstance(z, (int, float))
+                or not math.isfinite(a) or not math.isfinite(z) or z <= a):
+            out.append({})
+            continue
+        gap = a - prev_end if prev_end is not None else 0.0
+        # Short utterances still occupy time, even when too short to measure their delivery.
+        prev_end = z if prev_end is None else max(prev_end, z)
+        if z - a < 0.3:
             out.append({})
             continue
         n, unit = units(ln.get("text") or "")
         m: dict = {"unit": unit}
         if n:
             m["rate"] = round(n / (z - a), 1)
-        if prev_end is not None and a - prev_end >= PAUSE_S:
-            m["pause_before"] = round(a - prev_end, 1)
-        prev_end = z
+        if gap >= PAUSE_S:
+            m["pause_before"] = round(gap, 1)
         if pitch and x is not None:
             f0, db = _frames(x[int(a * sr):int(z * sr)], sr)
             voiced = f0[f0 > 0]
@@ -127,7 +135,7 @@ def describe(m: dict | None, emotion: str = "", pause: bool = True) -> str:
     if m.get("rate"):
         u = m.get("unit", "zh")
         speed = (T("快", "fast") if m["rate"] > FAST[u] else T("慢", "slow") if m["rate"] < SLOW[u] else T("正常", "normal"))
-        bits.append(T("语速{s}（{r} 字/秒）", "rate {s} ({r} words/s)", s=speed, r=m["rate"]) if u == "zh"
+        bits.append(T("语速{s}（{r} 字/秒）", "rate {s} ({r} chars/s)", s=speed, r=m["rate"]) if u == "zh"
                     else T("语速{s}（{r} 词/秒）", "rate {s} ({r} words/s)", s=speed, r=m["rate"]))
     if "range_st" in m:
         if m["range_st"] >= WIDE_ST:

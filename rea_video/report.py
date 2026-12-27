@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import html
 import re
+from collections import Counter
 from pathlib import Path
 
 from .readings import shot_description, shot_overlay_text
-from . import aspects, entities, narrative, performance, playbook
+from . import acting, aspects, entities, narrative, performance, playbook
 from .camera_track import brief as camera_brief
 from .classify import LABEL_ZH, mix_text
 from .i18n import LangDict, T, join, lang, semi, shot_ids
@@ -201,12 +202,19 @@ def _readers(b: dict) -> str:
         n = sum(1 for r in b["shots"] if r.get("vlm"))
         bits.append(T("AI 看图 {n}/{m} 镜", "AI image reading {n}/{m} shots", n=n, m=len(b["shots"])))
     if rv.get("shots"):
-        by = str(rv.get("by") or "agent")
-        # say who looked: an AI assistant's review is not a person checking the shots
-        if any(a in by.lower() for a in _AGENTS):
-            bits.append(T("AI 助手看图复核 {n} 镜", "AI assistant reviewed {n} shots", n=rv["shots"]))
-        else:
-            bits.append(T("{by} 看图复核 {n} 镜", "{by} reviewed {n} shots", by=by, n=rv["shots"]))
+        from .review import shot_reviewers
+
+        def credit(by: str) -> str:
+            return "agent" if any(a in by.lower() for a in _AGENTS) else by
+
+        counts = Counter(map(credit, shot_reviewers(b)))
+        if not counts:
+            counts[credit(str(rv.get("by") or "agent"))] = rv["shots"]
+        for by, n in counts.items():
+            if by == "agent":
+                bits.append(T("AI 助手看图复核 {n} 镜", "AI assistant reviewed {n} shots", n=n))
+            else:
+                bits.append(T("{by} 看图复核 {n} 镜", "{by} reviewed {n} shots", by=by, n=n))
     if any(r["base"]["decided_by"] == "user" for r in b["shots"]):
         bits.append(T("用户纠正", "user corrections"))
     out = " + ".join(bits)
@@ -592,8 +600,9 @@ def _plan_md(b: dict) -> list[str]:
 def _acting_md(b: dict) -> list[str]:
     """Who acts in which shot, with what emotion, face, body and voice, and how to get it in a remake."""
     rows, kinds = performance.table(b)
+    faces = _faces_md(b)
     if not rows:
-        return []
+        return faces
     L = [T("情绪写进提示词时用看得见的表情和动作，不写「开心」「难过」这类词，幅度宁小勿大（强情绪词容易出面具脸、假笑）；"
            "首帧图先把表情做到位；有台词的镜头先做有语气的配音，再让画面跟着声音演。AI 生成的镜头，下面的「表情」「动作」已经写进生成单元的提示词。",
            "In a prompt, describe the visible expression and movement rather than words like “happy” or “sad”, and keep it smaller rather "
@@ -603,7 +612,16 @@ def _acting_md(b: dict) -> list[str]:
     L += _table([T("镜头", "Shot"), T("谁", "Who"), T("情绪（强度）", "Emotion (strength)"), T("表情", "Face"), T("动作 / 变化", "Movement / change"),
                  T("语气", "Delivery"), T("复刻怎么做", "How to get it")], rows, fold_title=T("全部 {n} 镜", "all {n} shots", n=len(rows)))
     L += [""] + [f"- **{performance.ROUTE_ZH[k]}**{_colon()}{performance.route_text(k)}" for k in kinds]
-    return L
+    return L + ([""] + faces if faces else [])
+
+
+def _faces_md(b: dict) -> list[str]:
+    """What the main face of each shot measurably did, for timing an expression; it names movement, not emotion."""
+    rows = [[f"#{r['index']}", x] for r in b.get("shots", []) for x in [acting.facts(r)] if x]
+    if not rows:
+        return []
+    return [T("脸上什么时候动了什么（实测，秒从镜头开头算；只说动作，不等于情绪）：", "What the face did and when (measured, seconds from the shot's start; "
+              "movement, not emotion):"), ""] + _table([T("镜头", "Shot"), T("表情动作", "Facial movement")], rows, fold_title=T("全部 {n} 镜", "all {n} shots", n=len(rows)))
 
 
 def _content_md(b: dict, user: bool = False) -> list[str]:

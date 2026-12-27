@@ -1,9 +1,9 @@
 """Google Gemini as the image / video reader, through its own API (not an OpenAI-compatible gateway).
 
-Set GEMINI_API_KEY (or GOOGLE_API_KEY); the model is REA_GEMINI_MODEL. Gemini watches
+Set GEMINI_API_KEY (or GOOGLE_API_KEY); the model is REA_GEMINI_MODEL, the address REA_GEMINI_BASE_URL. Gemini watches
 video with its sound, so a clip goes in whole: inline when small, else through the Files API (deleted after the
 answer; an upload that can't be deleted expires on Google's side within 48 hours). Short clips are sampled densely
-(video_metadata.fps), long ones at Gemini's default. Used only when the user asks for a VLM (--vlm): the video leaves
+(videoMetadata.fps), long ones at Gemini's default. Used only when the user asks for a VLM (--vlm): the video leaves
 the machine.
 """
 from __future__ import annotations
@@ -24,9 +24,23 @@ from .media import duration_s
 from .util import LOG
 
 API = "https://generativelanguage.googleapis.com"
+
+
+def api_base() -> str:
+    """Google's address, or REA_GEMINI_BASE_URL: a gateway that serves Gemini's own API (…/v1beta/models/…)."""
+    return re.sub(r"/v1(beta)?$", "", os.getenv("REA_GEMINI_BASE_URL", "").strip().rstrip("/")) or API
+
 DEFAULT_MODEL = "gemini-3.7-flash"
 INLINE_MAX = 14 * 1024 * 1024  # base64 adds 33%: 14 MB raw -> ~18.7 MB body, under Gemini's 20 MB inline limit
 CLIP_FPS = ((30.0, 10.0), (120.0, 4.0))  # (clips up to s, frames a second); longer: Gemini's default (1)
+
+
+def clip_fps(p: Path) -> float | None:
+    """Frames a second to ask for, by the clip's length; None: Gemini's default."""
+    d = duration_s(p)
+    if d <= 0:
+        LOG.warning("could not read the length of %s; Gemini samples it at its default rate", Path(p).name)
+    return next((f for lim, f in CLIP_FPS if 0 < d <= lim), None)
 
 
 def api_key() -> str:
@@ -60,6 +74,7 @@ def _busy_wait(code: int, headers, body: str) -> float | None:
 class GeminiClient:
     """ask_json(prompt, media) like VLMClient; media = [(path, mime)], images and video/mp4 clips."""
     video_ok = True
+    takes_rate = True  # the frame rate a clip is seen at can be asked for
 
     media = "both"  # watches the clip with its sound and reads the key frames
 
@@ -68,6 +83,7 @@ class GeminiClient:
         self.key = key or api_key()
         if not self.key:
             raise GeminiError("GEMINI_API_KEY is not set")
+        self.base = api_base()
         self.model = model or os.getenv("REA_GEMINI_MODEL", "") or DEFAULT_MODEL
         self.timeout = timeout
         self.models = [self.model]
@@ -80,7 +96,8 @@ class GeminiClient:
 
     def _call(self, method: str, url: str, data: bytes | None = None, headers: dict | None = None, timeout: float = 120.0):
         req = urllib.request.Request(url, data=data, method=method,
-                                     headers={"x-goog-api-key": self.key, "User-Agent": f"rea-video/{__version__}", **(headers or {})})
+                                     headers={"x-goog-api-key": self.key, **({"Authorization": f"Bearer {self.key}"} if self.base != API else {}),
+                                              "User-Agent": f"rea-video/{__version__}", **(headers or {})})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return dict(r.headers), r.read()
@@ -94,7 +111,7 @@ class GeminiClient:
         """One answer, asked again after a wait when the service is rate-limited or briefly down."""
         for left in range(RETRIES, -1, -1):
             try:
-                return self._call("POST", f"{API}/v1beta/models/{self.model}:generateContent", json.dumps(body).encode(),
+                return self._call("POST", f"{self.base}/v1beta/models/{self.model}:generateContent", json.dumps(body).encode(),
                                   {"Content-Type": "application/json"}, timeout=self.timeout)[1]
             except GeminiError as exc:
                 if exc.wait is None or not left:
@@ -115,7 +132,7 @@ class GeminiClient:
 
     def _upload(self, p: Path, mime: str, max_wait: float = 900.0) -> dict:
         size = p.stat().st_size
-        h, _ = self._call("POST", f"{API}/upload/v1beta/files", json.dumps({"file": {"display_name": "rea-video"}}).encode(),
+        h, _ = self._call("POST", f"{self.base}/upload/v1beta/files", json.dumps({"file": {"display_name": "rea-video"}}).encode(),
                           {"X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
                            "X-Goog-Upload-Header-Content-Length": str(size), "X-Goog-Upload-Header-Content-Type": mime,
                            "Content-Type": "application/json"})
@@ -130,7 +147,7 @@ class GeminiClient:
             while info.get("state") == "PROCESSING" and waited < max_wait:
                 time.sleep(2.0)
                 waited += 2.0
-                info = json.loads(self._call("GET", f"{API}/v1beta/{info['name']}")[1])
+                info = json.loads(self._call("GET", f"{self.base}/v1beta/{info['name']}")[1])
         except Exception:
             self._delete(info.get("name", ""))
             raise
@@ -143,7 +160,7 @@ class GeminiClient:
         if not name:
             return
         try:
-            self._call("DELETE", f"{API}/v1beta/{name}")
+            self._call("DELETE", f"{self.base}/v1beta/{name}")
         except Exception as exc:  # noqa: BLE001  cleanup never masks the answer; Google drops it within 48 h
             LOG.warning("could not delete %s from Gemini (%s); it expires within 48 hours", name, str(exc)[:80])
 
@@ -177,18 +194,15 @@ class GeminiClient:
                 p = Path(p)
                 part: dict
                 if inline or not mime.startswith("video/"):
-                    part = {"inline_data": {"mime_type": mime, "data": base64.b64encode(p.read_bytes()).decode()}}
+                    part = {"inlineData": {"mimeType": mime, "data": base64.b64encode(p.read_bytes()).decode()}}
                 else:
                     info = self._upload(p, mime)
                     uploaded.append(info["name"])
-                    part = {"file_data": {"mime_type": info.get("mimeType") or mime, "file_uri": info["uri"]}}
+                    part = {"fileData": {"mimeType": info.get("mimeType") or mime, "fileUri": info["uri"]}}
                 if mime.startswith("video/"):
-                    d = duration_s(p)
-                    if d <= 0:
-                        LOG.warning("could not read the length of %s; Gemini samples it at its default rate", p.name)
-                    fps = next((f for lim, f in CLIP_FPS if 0 < d <= lim), None)
+                    fps = clip_fps(p)
                     if fps:
-                        part["video_metadata"] = {"fps": fps}
+                        part["videoMetadata"] = {"fps": fps}
                 parts.append(part)
             parts.append({"text": prompt})
             budget = max_tokens

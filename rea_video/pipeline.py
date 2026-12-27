@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import SCHEMA, __version__
+from . import SCHEMA, __version__, acting, face_track
 from .assets import detect_embedded, material_summary
 from .audio import analyze_audio, merge_audio_with_vlm, speaks_in
 from .sound_source import MUSIC_ZH, classify_sound_sources, per_clip_audio
@@ -32,11 +32,14 @@ from .i18n import T, join, semi, set_lang
 from .vlm import make_client, max_tokens_ceiling, SHOT_PROMPT, SILENT_NOTE, SOUND_NOTE, TAKE_NOTE, WHOLE_FRAMES_NOTE, WHOLE_MAX_SHEETS, WHOLE_PROMPT, WHOLE_SOUND_KEYS, normalize_shot_result, normalize_whole, prompt_lang_note, shot_hints, take_results, vlm_note
 
 
-def _sha256_head(path: Path, limit: int = 64 << 20) -> str:
+def _source_hashes(path: Path, limit: int = 64 << 20) -> dict[str, str]:
     h = hashlib.sha256()
     with path.open("rb") as f:
         h.update(f.read(limit))
-    return h.hexdigest()
+        head = h.hexdigest()
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return {"sha256_head": head, "sha256": h.hexdigest()}
 
 
 TAKE_MAX_S, TAKE_MAX_PIECES = 12.0, 8  # one VLM look at most this long / this many jump-cut pieces
@@ -73,7 +76,8 @@ _FINALIZE_ONLY = {"classify.py", "report.py", "plan.py", "production.py", "gener
 _DECODE_FP: str | None = None
 
 
-KEY_SHEET_MAX = 8  # key frames on one shot's contact sheet
+KEY_SHEET_MAX = 12  # key frames on one shot's contact sheet: all the tool picks (survey.KEY_MAX), or the one with the action may be the one left out
+SHEET_ROW = 8      # more than this go in two rows
 
 
 def whole_sheets(shot_records: list[dict], out: Path, limit: int = WHOLE_MAX_SHEETS) -> list[dict]:
@@ -84,6 +88,14 @@ def whole_sheets(shot_records: list[dict], out: Path, limit: int = WHOLE_MAX_SHE
         return have
     step = len(have) / limit
     return [have[int(i * step)] for i in range(limit)]
+
+
+def _reader(out: Path):
+    """The configured shot reader, once it is known what it receives of a clip."""
+    client = make_client(vlm_cache(out))
+    if hasattr(client, "look"):
+        client.look()
+    return client
 
 
 def whole_readers(client, cache_dir: Path | None = None) -> list:
@@ -291,10 +303,10 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
     # the survey (overview first, closer looks where needed): an agent's answers from `rea-video survey`, or the VLM's
     from .survey import key_frames, load_timeline, run as run_survey, source_at, vlm_asker
 
-    timeline = load_timeline(out, video, info)
+    timeline = load_timeline(out, video, info) if survey else None
     vlm_client = None  # one client for the survey and the shot pass: a model found down stays skipped
     if (timeline is None or "keyframes" not in timeline) and use_vlm and survey:
-        vlm_client = make_client(vlm_cache(out))
+        vlm_client = _reader(out)
         if vlm_client is not None:
             progress(out, "survey")
             try:
@@ -310,7 +322,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         from .vlm import make_video_reader
 
         cuts = timeline["cuts"]
-        watcher = make_video_reader(vlm_cache(out)) if use_vlm else None
+        vlm_client = vlm_client or (_reader(out) if use_vlm else None)
+        watcher = make_video_reader(vlm_cache(out), vlm_client) if use_vlm else None
         if watcher is not None:
             from . import camera
 
@@ -351,7 +364,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         sid = f"shot_{s.index:03d}"
         still_jobs.append((s.start + min(0.05, s.duration / 4), out / "shots" / f"{sid}_first.jpg"))
         still_jobs.append((max(s.start, s.end - min(0.08, s.duration / 4)), out / "shots" / f"{sid}_last.jpg"))
-    decode_pool = ThreadPoolExecutor(max_workers=3)
+    decode_pool = ThreadPoolExecutor(max_workers=4)
+    faces_job = decode_pool.submit(face_track.measure, str(video), info, shots)
     samples_job = decode_pool.submit(collect_all_samples, str(video), info, shots)
     sheets_job = decode_pool.submit(key_sheets, video, info, kf_by_shot)
     if track.n < STILLS_BATCH_EVERY * len(shots):  # dense cuts: one decode beats a seek per still
@@ -431,7 +445,7 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         # key frames: the survey's (the AI's picks and names) when it ran, else the tool's: start, stop, turn, extreme
         kf = kf_by_shot[s.index]
         sheet_frames, sheet_times = sheets.get(s.index) or (smp.frames, smp.frame_times)
-        shot_sheet(sheet_frames, sheet_times, out / "shots" / f"{sid}.jpg", n=len(sheet_frames) if sheet_frames is not smp.frames else 4)
+        shot_sheet(sheet_frames, sheet_times, out / "shots" / f"{sid}.jpg", n=len(sheet_frames) if sheet_frames is not smp.frames else 4, row=SHEET_ROW)
         motion = None
         if top(probs)[0] in ("code_render", "screen_capture") or facts.get("graphic_score", 0.0) >= 0.5:
             # rendered picture: element-level motion timeline, key-frame strip and hex palette for a code remake
@@ -473,6 +487,11 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         still_pool.shutdown()
     else:
         stills_job.result()
+    try:  # an extra: the breakdown goes on without it
+        for rec, s in zip(shot_records, shots):
+            acting.attach(rec, faces_job.result().get(s.index, []), face_track.look_width(info), out)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("facial movement measure failed: %s", str(exc)[:160])
     decode_pool.shutdown()
 
     # compute whole-video transcode context before selecting VLM units and formatting hints
@@ -487,7 +506,7 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
     vlm_info = {"used": False, "requested": use_vlm, "status": "off"}
     whole = None
     if use_vlm:
-        vlm_client = vlm_client or make_client(vlm_cache(out))
+        vlm_client = vlm_client or _reader(out)
         if vlm_client is None:
             LOG.warning("--vlm requested but no VLM config found (GEMINI_API_KEY / REA_VLM_*); continuing without it")
             vlm_info = {"used": False, "requested": True, "status": "not_configured", "error": "no_config"}
@@ -557,7 +576,7 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
 
             # The camera's path stays a read of its own: asked inside the shot read it came back with about half
             # the detail (fewer moves, rolls missed).
-            watcher = make_video_reader(vlm_cache(out))
+            watcher = make_video_reader(vlm_cache(out), client)
 
             # The shots, the whole video and the camera paths are read independently of one another: all in one
             # pool, the long whole-video read first, so none waits for another pass to end.
@@ -582,6 +601,10 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
             if watcher is not None:
                 camera_tasks, camera_summary = camera.path_tasks(watcher, video, shot_records, out)
                 reads += camera_tasks
+            # a read of its own as well: the shot read decides how the picture was made and keeps its own question
+            face_reader = client if client.media in ("both", "video") or watcher is None else watcher
+            face_tasks, face_summary = acting.tasks(face_reader, video, shot_records, out, prompt_lang_note())
+            reads += face_tasks
             done, done_lock = [0], threading.Lock()
             progress(out, "look", 0, len(reads))
 
@@ -603,6 +626,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
                     vlm_info["errors"].append(f"whole: {str(exc)[:160]}")
             if camera_summary is not None:
                 vlm_info["camera"] = {**camera_summary(), "cut_check": cut_check}
+            if face_tasks:
+                vlm_info["faces"] = face_summary()
             asked = [r for u in units for r in u]
             ok_shots = sum(1 for r in asked if r.get("vlm"))
             vlm_info.update(ok_shots=ok_shots, asked_shots=len(asked), total_shots=len(shot_records), calls=len(units), whole_ok=whole is not None)
@@ -662,7 +687,7 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
     )
     breakdown = {
         "schema": SCHEMA, "tool": {"name": "rea-video", "version": __version__}, "lang": lang,
-        "source": {"path": str(video), "filename": video.name, "sha256_head": _sha256_head(video), "width": info.width,
+        "source": {"path": str(video), "filename": video.name, **_source_hashes(video), "width": info.width,
                    "height": info.height, "fps": round(info.fps, 3), "duration": round(info.duration, 3), "vcodec": info.vcodec,
                    "aspect_ratio": info.aspect_ratio, "has_audio": info.has_audio, "rotation": info.rotation},
         "provenance": {k: v for k, v in prov.items() if k != "tags"}, "summary": {},

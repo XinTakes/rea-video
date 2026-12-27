@@ -38,6 +38,21 @@ The same shot also gets separate marks for:
 
 Lighting ratio, softness, color temperature and color are measured from pixels. The light source, rim light, whether it's outdoors and the capture speed come from looking at the image. The report lists both sides next to each other.
 
+## Expression and emotion
+
+| Item | Where it comes from | What it reports |
+|---|---|---|
+| Facial movement | Measured frame by frame (478 points on the face; counted only when the feature itself really moved) | Eyes widening, narrowing or closing, brows up or down, mouth corners up or down, lips pressed, upper lip lifted, gaze shifts, head turns, nods and tilts, each from which second to which; anything under 0.5 seconds is marked “brief” |
+| Emotion | Read from the face by a vision model or an agent | Main emotion, strength, how sure it is, and a second possibility when it is open |
+
+Only movement is measured: a raised brow can be surprise or a question, so the emotion takes someone who looks at the picture. Each reader gets what it can take in and answers in the same form:
+
+- Pictures only: close-ups of the moments the face differed most, when the face is small in the key frames.
+- Video: the face cut out of the shot and slowed down, 2x at a high frame rate for models that accept one, 6x for the rest. An agent gets the clip with `rea-video face-clip <output dir> --shot <number>`.
+- Neither: the report lists the measured movement and names no emotion.
+
+Only real or realistic human faces are measured, not animals, plush toys or 2D animation. Faces under 90 pixels wide, turned more than 35 degrees away, or in video under 20 frames a second are skipped. Mouth shapes made by talking don't count as expression. The first run downloads a model of about 3.8 MB.
+
 ## Editing and packaging layer
 
 The whole video is analyzed on one timeline instead of shot by shot, because a subtitle or sticker often spans a cut.

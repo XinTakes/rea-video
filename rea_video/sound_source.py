@@ -98,6 +98,7 @@ def classify_sound_sources(b: dict, meta: dict | None = None) -> dict:
         return {}
     whole = b.get("whole_video_vlm") or {}
     wm = whole.get("music") or {}
+    who = whole.get("heard_by") or "VLM"  # an agent that listened, or the VLM
     nar = whole.get("narration") or {}
     meta = meta or b.get("platform_meta") or {}
     shots = b["shots"]
@@ -156,12 +157,12 @@ def classify_sound_sources(b: dict, meta: dict | None = None) -> dict:
                         "The lyrics are about this very video's content / characters / product: a song written for this piece, almost certainly AI-generated or commissioned"))
         if wm.get("song_guess"):
             p["popular_song"] += 1.2
-            ev.append(T("VLM 认出了歌曲：{s}", "The VLM recognised the song: {s}", s=wm['song_guess']))
+            ev.append(T("{w} 认出了歌曲：{s}", "{w} recognised the song: {s}", w=who, s=wm['song_guess']))
         sg = wm.get("source_guess")
         if sg in ("ai_generated", "popular_song", "stock_library"):
             key = {"stock_library": "existing_library"}.get(sg, sg)
             p[key] += 0.8  # what was heard outweighs the format prior plus the ending shape
-            ev.append(T("VLM 听感判断：{s}", "VLM listening judgement: {s}",
+            ev.append(T("{w} 听感判断：{s}", "{w} listening judgement: {s}", w=who,
                         s={'ai_generated': T('AI 生成', 'AI-generated'), 'popular_song': T('知名歌曲', 'well-known song'), 'stock_library': T('曲库配乐', 'stock library music')}[sg]))
         mt = (meta.get("music") or {}) if isinstance(meta.get("music"), dict) else {}
         if mt_title(meta):
@@ -220,10 +221,10 @@ def classify_sound_sources(b: dict, meta: dict | None = None) -> dict:
         nt = nar.get("type")
         if nt == "tts":
             p["tts"] += 1.0
-            ev.append(T("VLM 判断为 TTS 合成音", "The VLM hears a TTS voice"))
+            ev.append(T("{w} 判断为 TTS 合成音", "{w} hears a TTS voice", w=who))
         elif nt == "human":
             p["human_recording"] += 0.8
-            ev.append(T("VLM 判断为真人声音", "The VLM hears a human voice"))
+            ev.append(T("{w} 判断为真人声音", "{w} hears a human voice", w=who))
         if live_share > 0.5:
             p["human_recording"] += 0.8
             ev.append(T("{s:.0%} 的画面偏实拍（还没看图确认）：人声多为同期录音或真人配音", "{s:.0%} of the picture leans live footage (not yet confirmed by an image reader): the voice is most likely location sound or a human voice-over", s=live_share)

@@ -741,7 +741,7 @@ def _wants_video(client) -> bool:
     if getattr(client, "video_ok", False):
         return True
     cfg = getattr(client, "cfg", None)
-    return bool(cfg) and getattr(cfg, "media", "both") != "frames"
+    return bool(cfg) and getattr(client, "media", getattr(cfg, "media", "both")) != "frames"
 
 
 def _task_clips(task: dict, clip_dir: Path) -> list[tuple[Path, str]]:

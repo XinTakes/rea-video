@@ -39,7 +39,7 @@ SWAY_S, SWAY = 1.0, {"x": 0.04, "y": 0.04, "zoom": 0.04, "roll": 4.0}
 # turning a wide lens stretches the picture: size and roll count as moves only beyond this share of the sideways travel
 LEAK = {"zoom": 0.15, "roll": 10.0}
 NAMES = {("x", 1): "left", ("x", -1): "right", ("y", 1): "up", ("y", -1): "down",
-         ("zoom", 1): "in", ("zoom", -1): "out", ("roll", 1): "roll_ccw", ("roll", -1): "roll_cw"}
+         ("zoom", 1): "in", ("zoom", -1): "out", ("roll", 1): "roll_cw", ("roll", -1): "roll_ccw"}  # the camera's own turn: it rolls clockwise, the picture turns the other way
 MOVE = LangDict({"left": "左摇/左移", "right": "右摇/右移", "up": "上摇/上升", "down": "下摇/下降", "in": "推近/放大", "out": "拉远/缩小",
                  "roll_cw": "顺时针滚转", "roll_ccw": "逆时针滚转", "static": "固定", "unknown": "看不出"},
                 en={"left": "pan / truck left", "right": "pan / truck right", "up": "tilt / rise up", "down": "tilt / lower down",
@@ -62,6 +62,22 @@ def _corners(gray: np.ndarray) -> np.ndarray:
     rank = np.arange(len(order)) - np.repeat(first, np.diff(np.r_[first, len(order)]))
     keep = order[rank < PER_CELL]
     return np.stack([xs[keep], ys[keep]], 1).astype(np.float32)
+
+
+def _picture(a: np.ndarray, b: np.ndarray) -> tuple[slice, slice]:
+    """The part of the frame that holds the picture. The edge of a plain bar beside it never moves, whatever the
+    camera does, and would pass for a background standing still."""
+    out = []
+    for axis in (1, 0):
+        plain = (a.std(axis=axis) < 3) & (b.std(axis=axis) < 3)
+        i, j, n = 0, len(plain), len(plain)
+        while i < n and plain[i]:
+            i += 1
+        while j > i and plain[j - 1]:
+            j -= 1
+        lo, hi = (i + 4 if i > 0.04 * n else 0), (j - 4 if n - j > 0.04 * n else n)
+        out.append(slice(lo, hi) if hi - lo > 0.2 * n else slice(0, n))
+    return out[0], out[1]
 
 
 def _follow(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -94,11 +110,14 @@ def read_step(a: np.ndarray, b: np.ndarray) -> np.ndarray | str:
     """The background's motion between two gray pictures: x, y (frame shares, the picture's own drift), zoom (log
     scale), roll (degrees), all about the frame's centre. "lost" when too little could be followed, "rival" when two motions
     cover the frame about equally and neither is surely the background's."""
+    full_h, full_w = a.shape
+    box = _picture(a, b)
+    a, b = np.ascontiguousarray(a[box]), np.ascontiguousarray(b[box])
     h, w = a.shape
     p, q = _follow(a, b)
     if len(p) < MIN_POINTS:
         return "lost"
-    tol = max(0.8, FIT_PX * max(w, h))
+    tol = max(0.8, FIT_PX * max(full_w, full_h))
     centre = np.float32([w / 2, h / 2])
     left = np.ones(len(p), bool)
     groups = []
@@ -128,7 +147,7 @@ def read_step(a: np.ndarray, b: np.ndarray) -> np.ndarray | str:
         if np.median(np.linalg.norm(q1 - q2, axis=1)) > 2 * tol and other[0] * CLEAR > cover:
             return "rival"
     dx, dy = centre @ m[:, :2].T + m[:, 2] - centre
-    return np.array([dx / w, dy / h, math.log(max(1e-6, math.hypot(m[0, 0], m[1, 0]))), -math.degrees(math.atan2(m[1, 0], m[0, 0]))])
+    return np.array([dx / full_w, dy / full_h, math.log(max(1e-6, math.hypot(m[0, 0], m[1, 0]))), -math.degrees(math.atan2(m[1, 0], m[0, 0]))])
 
 
 class Track:
@@ -251,8 +270,21 @@ def summarize(steps: list[tuple[float, float, np.ndarray | None]]) -> dict | Non
         out.append({**seg, "moves": moves or ["static"], "shift_x_pct": round(100 * float(net[0]), 1), "shift_y_pct": round(100 * float(net[1]), 1),
                     "scale": round(math.exp(float(net[2])), 3), "roll_deg": round(float(net[3]), 1)})
     jitter = np.concatenate(shake) if shake else np.zeros((1, 2))
-    return {"segments": out, "unknown_share": round(float((dt * ~known).sum() / dt.sum()), 3),
+    return {"segments": out, "shaky": shaky(steps), "unknown_share": round(float((dt * ~known).sum() / dt.sum()), 3),
             "shake_pct": round(100 * float(np.sqrt((jitter ** 2).sum(1).mean())), 3)}
+
+
+SHAKY = 0.6
+
+
+def shaky(steps: list[tuple[float, float, np.ndarray | None]]) -> bool:
+    """Does the picture jerk from reading to reading, for how fast the camera travels? Says yes only to clear shake: it
+    misses about half of what people call unsteady."""
+    v = np.array([s[2][:2] * 100 / max(1e-3, s[1] - s[0]) for s in steps if s[2] is not None])
+    if len(v) < 6:
+        return False
+    jerk = float(np.median(np.abs(np.diff(v, 2, axis=0)).max(1)))
+    return jerk / (1 + float(np.median(np.linalg.norm(v, axis=1)))) > SHAKY
 
 
 def words(seg: dict) -> str:
@@ -313,4 +345,4 @@ def brief(feats: dict) -> str:
         w = words(s)
         if not said or said[-1] != w:
             said.append(w)
-    return " → ".join(said[:4]) + (" → …" if len(said) > 4 else "")
+    return " → ".join(said[:4]) + (" → …" if len(said) > 4 else "") + (T("（画面抖）", " (shaky)") if path.get("shaky") else "")

@@ -20,7 +20,7 @@ from pathlib import Path
 import yaml
 
 from .readings import shot_description
-from . import entities, narrative, performance
+from . import acting, entities, narrative, performance
 from .camera_track import brief as camera_brief
 from .classify import LABEL_ZH, mix_text
 from .i18n import T, join
@@ -125,6 +125,9 @@ def timeline_line(r: dict, roles: dict, units: dict) -> str:
     act = performance.of(r)
     if act:
         f["act"] = _one_line(performance.summary(act), 40)
+    face = acting.facts(r)
+    if face:
+        f["face"] = _one_line(face, 60)
     f["camera"] = camera_brief(r.get("features") or {}) or CAMERA_ZH.get((r.get("features") or {}).get("camera", "unknown"), "—")
     trans = TRANSITION_ID.get(r.get("transition_in") or "cut")
     if trans:

@@ -4,6 +4,7 @@ into the breakdown so the summary, reports and replication plan reflect what the
 """
 from __future__ import annotations
 
+import math
 import re
 import shlex
 import time
@@ -13,9 +14,9 @@ from .i18n import T
 from .camera_track import facts as camera_facts
 from .classify import LABEL_ZH, LABELS, top
 from .util import as_rows
-from . import aspects, narrative, performance
+from . import acting, aspects, camera, narrative, performance
 from .narrative import ROLE_GUIDE
-from .vlm import SHOT_PROMPT, shot_hints
+from .vlm import SHOT_PROMPT, WHOLE_PROMPT, WHOLE_SOUND_KEYS, normalize_whole, shot_hints
 
 PERF_TEMPLATE = {"who": "", "emotion": "", "intensity": "", "face": "", "body": "", "arc": [], "voice": "", "key": False, "move": "", "movers": 0, "full_body": None, "backdrop": "", "en": ""}
 SHOOT_LIKE = ("live_action", "stop_motion")  # shots where "how was it shot / lit" applies
@@ -30,13 +31,27 @@ CONFUSIONS = re.search(r"注意区分：.*?\n\n", SHOT_PROMPT, re.S).group(0).st
 ASPECT_GUIDE = aspects.review_guide()
 
 PERF_GUIDE = performance.GUIDE
-INSTRUCTIONS = f"""你是这次的 VLM：逐个镜头看图，判断「底层画面」的制作方式，把答案写进 review_answers.json，然后运行
+# how to look, by what the agent can open (sight.py)
+LOOK = {
+"pictures": """1. 先看 storyboard.jpg 建立整体印象；每个镜头看 images 里的 sheet（这个镜头的关键帧：动作起止、转折、元素出入，一张就够，不用另开首尾帧）。
+   要细看时运行顶层的 zoom_cmd，把 {start} {end} {id} 换成该镜头的值；动作快、关键帧之间接不上的镜头也用它。""",
+"video": """1. 直接看视频，不用逐镜开图。先看一遍 watch.whole（整片，原速），弄清讲什么、有谁、怎么剪；再按顺序看 watch.reels：每个片段里依次放几个镜头，
+   画面上方写着镜头号和原片里的第几秒，已按你一秒能看到几帧排好快慢。写时间一律用上方的原片秒数，不要用片段自己的播放时间。
+   动作、表情变化、镜头怎么动以片段为准。priority=high 的镜头，或片段里看不清质感、小字的，再开 images 里的 sheet；还不够就运行 zoom_cmd，把 {start} {end} {id} 换成该镜头的值。
+   镜头里有 camera 要填时，按时间写摄像机怎么动：segments 每段写起止（原片秒数）、move（固定 / 推 / 拉 / 摇 / 移 / 升 / 降 / 环绕 / 跟随 / 滚转 / 变焦 / 手持晃动，可以组合）、
+   detail 幅度、speed、from 和 to（景别 / 角度）；方向以 motion.camera_path 量到的为准。path_en 用一句英文写整段路线。主体在动、镜头没动的写固定。""",
+}
+LISTEN = """
+
+你听得到声音：看 watch.whole 时一起听，把声音写进答案顶层的 sound（报告的声音、台词和音效都用它，复刻靠它还原）。听不清的留空，不要编。
+""" + re.search(r"声音要拆到可以复刻.*?画面上的什么事件。\n", WHOLE_PROMPT, re.S).group(0) + "sound 的格式：{" + re.search(r'"narration": .*?(?=,\n  "subtitles")', WHOLE_PROMPT, re.S).group(0).replace("{{", "{").replace("}}", "}") + "}"
+
+INSTRUCTIONS = f"""你是这次的 VLM：逐个镜头看，判断「底层画面」的制作方式，把答案写进 review_answers.json，然后运行
   rea-video apply-review <输出目录> --by <你的名字>
 把你的判断并入结论（会重写 breakdown.json、report.md、report.html）。
 
 怎么看：
-1. 先看 storyboard.jpg 建立整体印象；每个镜头看 images 里的 sheet（这个镜头的关键帧：动作起止、转折、元素出入，一张就够，不用另开首尾帧）。
-   要细看时运行顶层的 zoom_cmd，把 {{start}} {{end}} {{id}} 换成该镜头的值。
+<LOOK>
 2. priority=high 的镜头（低置信、次选接近、转码后实拍/AI 待确认）一定要看；其余镜头也尽量都答。
 3. common_evidence 是整片共有的工具证据（帧率、转码），每镜 tool.evidence 里不再重复。只依据画面证据，独立判断（这里不给 VLM 的答案，它会在融合时单独计入）。tool 一栏是确定性取证的结果，可能有误，但帧率类证据（24→30 重复帧）和 AIGC 标识可靠，
    和画面印象冲突时不要轻易推翻（见 SKILL.md「平台转码视频」）。
@@ -59,6 +74,7 @@ AI 生成 / 3D / 实拍镜头再填 replication：image_prompt（复刻首帧的
 video_prompt（复刻该镜头的<PROMPT_LANG>视频提示词：先看 sheet 关键帧首尾变化，再参考每镜实测 `motion` 字段里的 `camera_traj`、`net_zoom_pct` 与 `motion_regime`（camera_traj 只是线索：人物前后移动、手持晃动和漏检的切镜都会让它误报，和画面对不上时以画面为准），写清景别、机位角度、主体位置、动作过程、环境次级物理动态、结束状态与运镜方向幅度；推和拉不要写反；当 `motion_regime=anchored_pose` 时说明主体核心姿态与朝向保持锚定，动态来自 3D 视差运镜及风吹发丝衣摆/粒子流体/光影微动，足量写出真实次级物理张力但严禁凭空脑补转身、迈步或抬手等未发生的大幅肢体动作；当 `motion_regime=articulated_action` 时如实写清起止帧间的姿态变化轨迹与结束落幅；面部表情保持克制自然，只写想要的内容，不写否定句）、video_prompt_en（英文版）、
 motion_prompt（首帧/首尾帧模式下的纯动态提示词：只写实测与可见的运动过程、次级物理动态、结束状态和运镜方向幅度，不重复描述首帧图里已有的外貌、场景和光线）、motion_prompt_en（英文纯动态版）。
 这些提示词会被合并进「生成单元」的多镜头提示词，所以每镜只写这一镜的内容，统一的风格和场景描述写在 description 里即可。
+{performance.WHO_ACTS}镜头里有 lines（语音识别分出的说话人和台词）时拿它对照。
 
 实拍/写实镜头再填 aspects（怎么拍、怎么打光；纯图形/界面画面不填），像素测不出的部分靠你看：
 {ASPECT_GUIDE}
@@ -129,8 +145,9 @@ def _priority(rec: dict, ctx: dict) -> tuple[str, list[str]]:
     return ("high" if why else "normal"), why
 
 
-def build_tasks(breakdown: dict) -> tuple[dict, dict]:
-    """-> (tasks, empty answer template)."""
+def build_tasks(breakdown: dict, watch: dict | None = None) -> tuple[dict, dict]:
+    """-> (tasks, empty answer template). ``watch``: the clips made for an agent that watches video (reel.build), with
+    "hears" telling whether it gets the sound; None: the agent looks at pictures."""
     video = breakdown["source"]["path"]
     ctx = breakdown.get("video_context") or {}
     from .memory import hint_for, patterns
@@ -144,10 +161,19 @@ def build_tasks(breakdown: dict) -> tuple[dict, dict]:
         if not said[rec["index"]]:  # no burned-in subtitles here: what the recognizer heard, when it ran
             said[rec["index"]] = " ".join(ln["text"] for ln in (breakdown.get("speech") or {}).get("lines") or []
                                           if rec["start"] <= (ln["start"] + ln["end"]) / 2 < rec["end"])[:160]
+    # who says each line, when the recognizer told two or more voices apart: a line said to the person in frame
+    # means someone else is there, which decides who does each act in the description
+    heard = [ln for ln in (breakdown.get("speech") or {}).get("lines") or [] if ln.get("text")]
+    voices = {ln.get("speaker") for ln in heard if ln.get("speaker")}
+    by: dict[int, list[str]] = {}
+    for rec in breakdown["shots"] if len(voices) >= 2 else []:
+        by[rec["index"]] = [f"{ln.get('speaker') or '?'}: {ln['text']}" for ln in heard
+                            if rec["start"] <= (ln["start"] + ln["end"]) / 2 < rec["end"]][:12]
     for rec in breakdown["shots"]:
         # only the deterministic layer is shown: the agent should judge independently of any VLM answer
         ranked = sorted(rec["deterministic"]["probs"].items(), key=lambda kv: -kv[1])
         alt = ranked[1:2]
+        face = acting.main_face(rec) if acting.is_person(rec) else None
         prio, why = _priority(rec, ctx)
         dl, dp = top(rec["deterministic"]["probs"])
         past = hint_for(dl, pats)
@@ -175,7 +201,10 @@ def build_tasks(breakdown: dict) -> tuple[dict, dict]:
             # the sheet already holds the key frames; separate first / last frames would triple the image tokens
             **({"keyframes": [[k["t"], k.get("role", "")] for k in rec["keyframes"]]} if rec.get("keyframes") else {}),
             **({"said": said[rec["index"]]} if said.get(rec["index"]) else {}),
-            "images": {"sheet": rec["assets"]["sheet"], **({"strip": rec["assets"]["strip"]} if rec["assets"].get("strip") else {})},
+            **({"lines": by[rec["index"]]} if by.get(rec["index"]) else {}),
+            "images": {"sheet": rec["assets"]["sheet"], **({"strip": rec["assets"]["strip"]} if rec["assets"].get("strip") else {}),
+                       **({"face": rec["assets"]["face"]} if face and rec["assets"].get("face") else {})},
+            **({"face_facts": acting.facts(rec) or T("没有明显变化", "no clear change")} if face else {}),
             "_shoot_like": shoot_like,
             "_acting": any(l in performance.ACTING_LABELS for l, _ in ranked[:2]),
         })
@@ -193,7 +222,7 @@ def build_tasks(breakdown: dict) -> tuple[dict, dict]:
         pk_answers = {"stickers": [{"id": st["id"], "is_overlay": None, "what": ""} for st in sts],
                       "text": [{"id": c["id"], "kind": ""} for c in txt[:80]], "missed": []}
     shoot = {s["id"]: s.pop("_shoot_like") for s in shots}
-    acting = {s["id"]: s.pop("_acting") for s in shots}
+    acts = {s["id"]: s.pop("_acting") for s in shots}
     # whole-video evidence (frame rate, transcode) repeats on most shots: state it once at the top
     from collections import Counter
 
@@ -203,14 +232,19 @@ def build_tasks(breakdown: dict) -> tuple[dict, dict]:
         s["tool"]["evidence"] = [e for e in s["tool"]["evidence"] if e not in common]
         if "aspects" in s:
             s["aspects"] = _strip_glosses(s["aspects"])
-    instructions = INSTRUCTIONS.replace("<PROMPT_LANG>", "英文" if breakdown.get("lang") == "en" else "中文")
+    whole = breakdown.get("whole_video_vlm") or {}
+    listens = bool(watch and watch.get("hears") and (breakdown.get("audio") or {}).get("has_audio")
+                   and (whole.get("heard_by") or not (whole.get("narration") or whole.get("music"))))
+    instructions = (INSTRUCTIONS.replace("<LOOK>", LOOK["video" if watch else "pictures"]) + (LISTEN if listens else "")).replace("<PROMPT_LANG>", "英文" if breakdown.get("lang") == "en" else "中文")
     if breakdown.get("lang") == "en":
         instructions += "\n\n报告语言是英文：evidence、description、image_prompt、video_prompt 和其他自由文本都用英文写（video_prompt_en 可以和 video_prompt 相同）。"
     # run from the package directory: `tiles .` finds the video, so this file carries no local path
     tasks = {"instructions": instructions, "video": Path(str(video)).name, "storyboard": "storyboard.jpg",
+             **({"watch": {k: watch[k] for k in ("whole", "reels")}} if watch else {}),
              "zoom_cmd_cwd": "package root",
              "zoom_cmd": _tiles_cmd(".", 0, 0, 0.2, "check_ID.jpg")
              .replace("--start 0.00 --end 0.00", "--start {start} --end {end}").replace("check_ID.jpg", "check_{id}.jpg"),
+             **({"face_guide": acting.REVIEW_GUIDE, "face_clip_cmd": "rea-video face-clip . --shot {id}"} if any(s.get("face_facts") for s in shots) else {}),
              "shot_aspects_template": aspects.review_template(),
              "video_context": {k: ctx.get(k) for k in ("transcoded", "platform", "native30", "film_hint_share") if k in ctx},
              "aigc": (breakdown.get("provenance") or {}).get("aigc"),
@@ -224,9 +258,11 @@ def build_tasks(breakdown: dict) -> tuple[dict, dict]:
                                      "evidence": [], "description": "", "narrative": {"role": "", "point": ""}, "embedded_assets": [],
                                      "ai_edits": list(((rec_by_id.get(s["id"], {}).get("vlm") or {}).get("ai_edits")) or []),
                                      "same_clip_as": None,
+                                     **({"camera": {"one_take": True, "segments": [], "path_en": ""}} if watch and camera.wanted(rec_by_id[s["id"]]) and not camera.fixed_path(rec_by_id[s["id"]]) else {}),
                                      "replication": {"image_prompt": "", "video_prompt": "", "video_prompt_en": "", "motion_prompt": "", "motion_prompt_en": ""},
                                      **({"aspects": aspects.review_template()} if shoot[s["id"]] else {}),
-                                     **({"performance": dict(PERF_TEMPLATE)} if acting[s["id"]] else {})} for s in shots],
+                                     **({"performance": {**PERF_TEMPLATE, **({"sure": "", "maybe": ""} if s.get("face_facts") else {})}} if acts[s["id"]] else {})} for s in shots],
+               **({"sound": {}} if listens else {}),
                "aspects": aspects.review_template(video=True),
                "story": {"summary": "", "hook": "", "highlights": [""]},
                "cast": {"style": "", "characters": [{"id": "A", "name": "", "kind": "", "look": "", "role": "", "voice": "", "shots": []}],
@@ -246,8 +282,10 @@ def _clean_split(sp) -> tuple[dict | None, str | None]:
         return None, "split_suggestion 的 cuts / labels 要是列表"
     try:
         cuts = [float(c) for c in cuts_in]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "split_suggestion.cuts 里有不是数字的秒点"
+    if not all(math.isfinite(c) for c in cuts):  # JSON 1e999 reads back as inf, and inf sorts into the report
+        return None, "split_suggestion.cuts 里有不是有限数字的秒点"
     bad = [x for x in labels_in if x not in LABELS]
     if bad:
         return None, f"split_suggestion.labels 有未知类别 {bad}（可选：{', '.join(LABELS)}）"
@@ -265,8 +303,10 @@ def _clean(ans: dict) -> tuple[dict | None, str | None]:
     for k in LABELS:
         try:
             vals[k] = max(0.0, float(probs.get(k, 0) or 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None, f"{k} 的概率不是数字"
+        if not math.isfinite(vals[k]):  # 1e999 in the answers file is inf: inf/inf stored NaN into the breakdown
+            return None, f"{k} 的概率不是有限数字"
     total = sum(vals.values())
     if total <= 0:
         return None, "label_probs 全为 0（没作答），跳过"
@@ -302,6 +342,26 @@ def _clean(ans: dict) -> tuple[dict | None, str | None]:
             "overlay_text": [str(x) for x in ans["overlay_text"] if str(x).strip()] if isinstance(ans.get("overlay_text"), list) else None,
             "ai_edits": [{"kind": e["kind"], "evidence": str(e.get("evidence", ""))} for e in as_rows(ans.get("ai_edits"))
                          if isinstance(e, dict) and e.get("kind") in EDIT_KINDS]}, None
+
+
+def _camera_path(ans, rec: dict) -> dict | None:
+    """The camera's path as answered, in the video's seconds. Seconds counted from the shot's own start are moved there."""
+    path = camera._clean(ans, 0.0, 1.0) if isinstance(ans, dict) else None
+    if not path:
+        return None
+    start, end = float(rec["start"]), float(rec["end"])
+    segs = path["segments"]
+    if start > 0.2 and segs[0]["start"] < start - 0.2 and max(s["end"] for s in segs) <= end - start + 0.2:
+        segs = [{**s, "start": s["start"] + start, "end": s["end"] + start} for s in segs]
+    segs = [{**s, "start": round(max(s["start"], start), 2), "end": round(min(s["end"], end), 2)} for s in segs]
+    segs = [s for s in segs if s["end"] > s["start"]]
+    return {**path, "segments": segs} if segs else None
+
+
+def shot_reviewers(breakdown: dict) -> list[str]:
+    """One reviewer per answered shot, in shot order."""
+    return [str(review.get("_by") or "agent") for rec in breakdown["shots"]
+            if (review := rec.get("review")) and review.get("label_probs")]
 
 
 def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict:
@@ -344,6 +404,11 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
         rec = recs[sid]
         before = rec["base"]["label"]
         rec["review"] = clean
+        path = _camera_path(ans.get("camera"), rec)
+        if path:
+            rec["camera_path"] = {**path, "by": by}
+        elif not rec.get("camera_path") and (still := camera.fixed_path(rec)) and camera.wanted(rec):
+            rec["camera_path"] = still
         applied.append(sid)
         changes.append((sid, before))
     pk_applied: dict = {}
@@ -388,6 +453,11 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
         story["by"] = by
         breakdown["review_story"] = story
         video_applied.append("story")
+    sound = answers.get("sound") if isinstance(answers.get("sound"), dict) else {}
+    heard = {k: v for k, v in (normalize_whole(sound) or {}).items() if k in WHOLE_SOUND_KEYS and v}
+    if heard:
+        breakdown["whole_video_vlm"] = {**(breakdown.get("whole_video_vlm") or {}), **heard, "heard_by": by}
+        video_applied.append("sound")
     whole = aspects.clean_answers(answers.get("aspects"), video=True)
     if whole:
         breakdown["review_aspects"] = whole
@@ -399,7 +469,10 @@ def apply_answers(breakdown: dict, answers: dict, by: str | None = None) -> dict
         cast["by"] = by
         breakdown["review_cast"] = cast
         video_applied.append("cast")
-    breakdown.setdefault("analysis", {})["review"] = {"by": by, "shots": len(applied), "of": len(breakdown["shots"]),
-                                                       "time": time.strftime("%Y-%m-%d %H:%M"), "problems": problems}
+    reviewers = shot_reviewers(breakdown)
+    breakdown.setdefault("analysis", {})["review"] = {
+        "by": ", ".join(dict.fromkeys(reviewers)) or by, "shots": len(reviewers), "of": len(breakdown["shots"]),
+        "time": time.strftime("%Y-%m-%d %H:%M"), "problems": problems,
+    }
     return {"applied": applied, "problems": problems, "unanswered": unanswered, "before": dict(changes),
             "packaging": pk_applied, "video": video_applied}

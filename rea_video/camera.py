@@ -29,7 +29,26 @@ PROMPT = """这个视频是原片一个镜头放慢 {slow:g} 倍后的样子（�
 - 主体自己在动、镜头没动的，写固定；画面完全不动（定格）的写「定格」。
 - 中间有切镜或转场就在那里分段并写明；没有就是一镜到底。
 最后用一句英文写出整段运镜路线（给视频生成模型照着做的，秒数换算回原速，即除以 {slow:g}）。
-只输出 JSON：{{"one_take": true/false, "segments": [{{"start": 0, "end": 0, "move": "…", "detail": "…", "speed": "…", "from": "景别/角度", "to": "景别/角度"}}], "path_en": "…"}}"""
+{measured}只输出 JSON：{{"one_take": true/false, "segments": [{{"start": 0, "end": 0, "move": "…", "detail": "…", "speed": "…", "from": "景别/角度", "to": "景别/角度"}}], "path_en": "…"}}"""
+
+
+# Which way the camera went is measured more reliably than it is seen (a slow push looks fixed, a sideways move is
+# missed); what the framing starts and ends on, and which of the small drifts matter, is seen better than measured.
+MEASURED = """工具逐帧量到的运镜（秒数同样按这个放慢后的视频算）：{path}。
+方向以它为准。它分不开摇和移、推近和变焦，也会把很小的漂移写进来，这两点看画面定；它写固定、你也看不出在动的，就写固定。
+"""
+
+
+def measured(shot: dict) -> str:
+    """The measured path in the slowed clip's seconds, or "" when it was not measured."""
+    from .camera_track import path_line
+
+    path = (shot.get("features") or {}).get("camera_track")
+    if not path or not path.get("segments"):
+        return ""
+    t0 = path["segments"][0]["start"]
+    segs = [{**s, "start": (s["start"] - t0) * SLOW, "end": (s["end"] - t0) * SLOW} for s in path["segments"]]
+    return MEASURED.format(path=path_line({**path, "segments": segs}, 0.0))
 
 
 def _strip(video: Path, t: float, out: Path) -> Path:
@@ -49,9 +68,11 @@ def _strip(video: Path, t: float, out: Path) -> Path:
 def _slowed(video: Path, start: float, end: float, out: Path) -> Path:
     if not out.is_file():
         out.parent.mkdir(parents=True, exist_ok=True)
+        part = out.with_name(f"{out.stem}.part.mp4")  # a clip cut short by an error is not taken for a finished one next time
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", str(video),
                         "-an", "-vf", f"setpts={SLOW}*PTS,scale=-2:480", "-r", "30", "-c:v", "libx264", "-crf", "26",
-                        "-preset", "fast", str(out)], check=True)
+                        "-preset", "fast", str(part)], check=True)
+        part.replace(out)
     return out
 
 
@@ -60,13 +81,23 @@ def wanted(shot: dict) -> bool:
     return MIN_SECONDS <= float(shot["end"]) - float(shot["start"]) <= MAX_SECONDS
 
 
-def _clean(raw: dict, start: float) -> dict | None:
+def fixed_path(shot: dict) -> dict | None:
+    """The path of a shot measured as fixed from start to end, else None. A reader has nothing to add there: the moves the
+    measure misses it does not see either."""
+    path = (shot.get("features") or {}).get("camera_track") or {}
+    if not path.get("segments") or path.get("shaky") or any(s["moves"] != ["static"] for s in path["segments"]):
+        return None
+    return {"segments": [{"start": round(float(shot["start"]), 2), "end": round(float(shot["end"]), 2), "move": "固定", "detail": "",
+                          "speed": "", "from": "", "to": ""}], "one_take": True, "path_en": "Static camera, no movement.", "by": "measured"}
+
+
+def _clean(raw: dict, start: float, slow: float = SLOW) -> dict | None:
     segments = []
     for item in raw.get("segments") or []:
         if not isinstance(item, dict):
             continue
         try:
-            a, b = float(item.get("start")) / SLOW, float(item.get("end")) / SLOW
+            a, b = float(item.get("start")) / slow, float(item.get("end")) / slow
         except (TypeError, ValueError):
             continue
         segments.append({"start": round(start + a, 2), "end": round(start + b, 2),
@@ -81,7 +112,15 @@ def path_tasks(reader, video: Path, shots: list[dict], out: Path):
     """One task per shot long enough to move, each setting ``shot["camera_path"]``, and a function giving the counts for
     the analysis block once they have run: the caller runs them alongside its other reads."""
 
-    asked = [s for s in shots if wanted(s)]
+    asked = []
+    for s in shots:
+        if wanted(s):
+            still = fixed_path(s)
+            if still:
+                s["camera_path"] = still
+            else:
+                asked.append(s)
+    still_count = sum(1 for s in shots if (s.get("camera_path") or {}).get("by") == "measured")
     errors: list[str] = []
 
     def one(shot: dict) -> None:
@@ -89,7 +128,7 @@ def path_tasks(reader, video: Path, shots: list[dict], out: Path):
         tag = hashlib.sha1(f"{video.resolve()}:{start:.3f}:{end:.3f}".encode()).hexdigest()[:10]
         try:
             clip = _slowed(video, start, end, out / "camera" / f"{shot.get('id', tag)}_{tag}.mp4")
-            raw = reader.ask_json(PROMPT.format(slow=SLOW, seconds=(end - start) * SLOW), [(clip, "video/mp4")])
+            raw = reader.ask_json(PROMPT.format(slow=SLOW, seconds=(end - start) * SLOW, measured=measured(shot)), [(clip, "video/mp4")])
         except Exception as exc:  # noqa: BLE001  the breakdown goes on without the path
             errors.append(f"{shot.get('id')}: {str(exc)[:160]}")
             return
@@ -98,7 +137,7 @@ def path_tasks(reader, video: Path, shots: list[dict], out: Path):
             shot["camera_path"] = path
 
     def summary() -> dict:
-        return {"asked": len(asked), "ok": sum(1 for s in asked if s.get("camera_path")), "by": reader.describe(), "errors": errors}
+        return {"asked": len(asked), "ok": sum(1 for s in asked if s.get("camera_path")), "measured_fixed": still_count, "by": reader.describe(), "errors": errors}
 
     LOG.info("camera paths: %d shots, by %s", len(asked), reader.describe())
     return [lambda s=s: one(s) for s in asked], summary

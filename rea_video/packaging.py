@@ -632,28 +632,67 @@ def _crowd(c: dict, cues: list[dict]) -> int:
     return sum(1 for o in cues if o is not c and o["t0"] <= t < o["t1"] and 0.7 <= o["line_h"] / max(c["line_h"], 1e-6) <= 1.4)
 
 
+def _anchors(c: dict) -> tuple[float, float, float]:
+    x, _, w, _ = c["bbox"]
+    return x, x + w / 2, x + w
+
+
 def _aligned(lane: list[dict]) -> bool:
     """Lines of one subtitle track share a horizontal anchor: centred, left- or right-aligned. Words of a page
     (a menu, a file list, a button) that happen to sit at the same height are scattered across it."""
     if len(lane) < 2:
         return True
-    anchors = ([c["bbox"][0] for c in lane], [c["bbox"][0] + c["bbox"][2] / 2 for c in lane],
-               [c["bbox"][0] + c["bbox"][2] for c in lane])
+    anchors = zip(*(_anchors(c) for c in lane))
     return min(float(np.median(np.abs(np.array(a) - np.median(a)))) for a in anchors) <= 0.05
 
 
 def classify_cues(cues: list[dict], duration: float) -> None:
     """Assign each cue a kind (subtitle / huazi / title / label / scene)."""
-    # lanes: cues stacked at the same place one after another
+    def center_y(c: dict) -> float:
+        return c["bbox"][1] + c["bbox"][3] / 2
+
+    def fits(c: dict, ref: dict) -> bool:
+        return (abs(center_y(c) - center_y(ref)) < max(0.03, 1.2 * ref["line_h"])
+                and abs(c["line_h"] - ref["line_h"]) < 0.35 * ref["line_h"]
+                and c["t0"] >= ref["t1"] - 0.6)
+
+    def share_anchor(*lines: dict) -> bool:
+        return any(max(xs) - min(xs) <= 0.05 for xs in zip(*map(_anchors, lines)))
+
+    def established(lines: list[dict]) -> bool:
+        return all(r["t1"] - r["t0"] >= 0.7 for r in lines) and share_anchor(*lines)
+
+    def competing(c: dict, lane: list[dict]) -> bool:
+        if len(lane) < 3 or c["t0"] != lane[-1]["t0"]:
+            return False
+        # Leave short stacked lines alone when they already fit in either order.
+        if fits(c, lane[-1]) and fits(lane[-1], c):
+            return False
+        # Both must fit the same lane, close in time to the last readable line.
+        return (fits(c, lane[-2]) and c["t0"] <= lane[-2]["t1"] + 0.6
+                and established(lane[-3:-1]))
+
     lanes: list[list[dict]] = []
+    replies: list[tuple[dict, dict]] = []
     for c in sorted(cues, key=lambda c: c["t0"]):
-        cy = c["bbox"][1] + c["bbox"][3] / 2
         for lane in lanes:
+            if competing(c, lane):
+                recent = lane[-3:-1]
+                aligned = share_anchor(*recent, c)
+                if aligned != share_anchor(*recent, lane[-1]):
+                    if aligned:
+                        lane[-1], c = c, lane[-1]
+                    if center_y(c) > 0.78 and 0 < len(_norm(c["text"])) <= 2 and fits(lane[-1], c):
+                        replies.append((c, lane[-1]))
+                    continue  # the other cue can still join a different lane
             ref = lane[-1]
-            rcy = ref["bbox"][1] + ref["bbox"][3] / 2
-            # one after another at the same place, same size: not two texts on screen together
-            if (abs(cy - rcy) < max(0.03, 1.2 * ref["line_h"]) and abs(c["line_h"] - ref["line_h"]) < 0.35 * ref["line_h"]
-                    and c["t0"] >= ref["t1"] - 0.6):
+            if fits(c, ref):
+                # Keep the caption as the reference when smaller, off-anchor text
+                # appears and disappears within it faster than settle_cues can show.
+                if (len(lane) >= 2 and ref["t0"] < c["t0"] and c["t1"] < ref["t1"]
+                        and c["t1"] - c["t0"] < 0.15 and c["line_h"] < ref["line_h"]
+                        and established(lane[-2:]) and not share_anchor(*lane[-2:], c)):
+                    continue
                 lane.append(c)
                 break
         else:
@@ -713,6 +752,12 @@ def classify_cues(cues: list[dict], duration: float) -> None:
             if not (track and abs(c["bbox"][1] + c["bbox"][3] / 2 - tcy) < max(0.03, 1.2 * th)
                     and abs(c["line_h"] - th) < 0.35 * th):
                 c["_page"], c["_sub_lane"] = True, False
+    # Let a short reply keep its own track if it has one. Otherwise it can share
+    # the simultaneous caption's lane without changing that lane's style or timing tests.
+    for reply, caption in replies:
+        if len(lanes[reply["lane"]]) == 1 and caption["_sub_lane"]:
+            reply["lane"] = caption["lane"]
+            reply["_sub_lane"] = True
     for c in cues:
         st = c.get("style") or {}
         score, why = _decor_score(c)
@@ -1574,6 +1619,16 @@ def _ts(t: float, sep: str = ",") -> str:
     return f"{h:02d}:{m:02d}:{s:02d}{sep}{ms:03d}"
 
 
+def _ass_ts(t: float) -> str:
+    """ASS Dialogue time, H:MM:SS.cc. Slicing _ts()[1:-1] truncated the hour at 10h
+    (10:00:00.000 -> 0:00:00.00) and floored the centiseconds (1.999 -> 1.99, not 2.00)."""
+    cs = int(round(max(0.0, t) * 100))
+    h, cs = divmod(cs, 360_000)
+    m, cs = divmod(cs, 6_000)
+    s, cs = divmod(cs, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
 def cue_rows(c: dict) -> list[str]:
     """The lines of a cue as OCR read them, so a "/" inside a line (24/7, 2026/11/23, km/h) stays part of it."""
     return c.get("lines") or c["text"].split("/")
@@ -1718,7 +1773,7 @@ def to_ass(cues: list[dict], width: int, height: int) -> str:
         # OCR text is literal: "{...}" would be read as override tags and "\\" as an escape
         text = "\n".join(rows).replace("\r\n", "\n").replace("\r", "\n").replace("\\", "＼").replace("{", "｛").replace("}", "｝")
         text = "\\N".join(text.replace("\n", "")) if vertical else text.replace("\n", "\\N")
-        events.append(f"Dialogue: {0 if c['kind'] == 'subtitle' else 1},{_ts(c['t0'], '.')[1:-1]},{_ts(c['t1'], '.')[1:-1]},{name},,0,0,0,,{{{tags}}}{text}")
+        events.append(f"Dialogue: {0 if c['kind'] == 'subtitle' else 1},{_ass_ts(c['t0'])},{_ass_ts(c['t1'])},{name},,0,0,0,,{{{tags}}}{text}")
     return "\n".join(head + list(styles.values()) + ["", "[Events]",
                      "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"] + events) + "\n"
 

@@ -8,6 +8,10 @@ REA_VLM_MODEL may be a comma-separated fallback list.
 REA_VLM_MEDIA = both | video | frames  (default both: a short clip as data:video/mp4 plus keyframes)
 REA_VLM_VIDEO_PART = image_url | video_url  (how a clip is attached; unset: image_url, switching to video_url by
                      itself when the endpoint refuses the first form, as DashScope does)
+What the endpoint really passes on is measured once per model (sight.py). A Gemini model behind a gateway is asked through
+Gemini's own request form when the gateway serves it: the frame rate can be set there, and a clip is otherwise seen at one
+frame a second. A model that turns out to see no motion gets the key frames only, and one that hears nothing is not asked
+about the sound.
 REA_VLM_REASONING_EFFORT = low | medium | high  (passed through when set; thinking models answer these prompts
                      several times faster and cheaper on low)
 REA_VLM_INITIAL_TOKENS = the survey's starting max_tokens (default 2048, capped by REA_VLM_MAX_TOKENS; Gemini too);
@@ -25,6 +29,7 @@ import copy
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import threading
@@ -216,6 +221,8 @@ class VLMClient:
         self.video_part = cfg.video_part if cfg.video_part in ("image_url", "video_url") else "image_url"
         self._part_settled = cfg.video_part in ("image_url", "video_url")  # set by the user, or learned from an answer / a second refusal
         self._lock = threading.Lock()
+        self.hears_sound = True
+        self.native: set[str] = set()  # models whose clips go through Gemini's own request form (look())
         host = re.sub(r"^https?://", "", cfg.base_url).split("/")[0].rsplit("@", 1)[-1].split(":")[0]
         if cfg.base_url.lower().startswith("http://") and host not in ("localhost", "127.0.0.1", "::1", "[::1]"):
             LOG.warning("REA_VLM_BASE_URL 不是 https，API key 会明文发送到 %s", host)
@@ -226,8 +233,71 @@ class VLMClient:
     def gave_up(self) -> bool:
         return self.dead_requests >= self.MAX_DEAD_REQUESTS
 
+    @property
+    def takes_rate(self) -> bool:
+        """The frame rate a clip is seen at can be asked for (look())."""
+        return self.models[0] in self.native
+
     def describe(self) -> str:
         return self.cfg.describe()
+
+    def look(self) -> None:
+        """Find out what the model receives of a clip and settle how clips are sent (sight.py). Changes nothing when the
+        clips are switched off or the question cannot be put."""
+        from . import sight
+
+        if self.media == "frames" or not sight.enabled():
+            return
+        for model in self.models:
+            def ask(question: str, clip: Path, native: bool) -> dict:
+                if native:
+                    return self._answer(model, [{"type": "image_url", "image_url": {"url": _data_uri(clip, "video/mp4"), "fps": sight.ASK_FPS}},
+                                                {"type": "text", "text": question}], 4096, native=True)
+                return self.ask_json(question, [(clip, "video/mp4")])
+
+            name, got = f"{model} @ {self.cfg.base_url}", None
+            if "gemini" in model.lower():
+                got = sight.measure(f"{name} (native)", lambda q, c: ask(q, c, True))
+                if got and got["fps"] >= sight.ASK_FPS / 2:
+                    self.native.add(model)
+                else:
+                    got = None
+            if model != self.models[0]:
+                continue
+            got = got or sight.measure(name, lambda q, c: ask(q, c, False))
+            if got:
+                self.hears_sound = got["hears"]
+                if got["fps"] < sight.SEES_MOTION and self.media == "both":
+                    self.media = "frames"
+
+    def _post_native(self, model: str, content: list[dict], max_tokens: int) -> tuple[str, str]:
+        """The same request in Gemini's own form (…/v1beta/models/<model>:generateContent)."""
+        parts = []
+        for c in content:
+            if c["type"] == "text":
+                parts.append({"text": c["text"]})
+                continue
+            item = c[c["type"]]
+            mime, data = re.match(r"data:([^;]+);base64,(.*)", item["url"], re.S).groups()
+            parts.append({"inlineData": {"mimeType": mime, "data": data}, **({"videoMetadata": {"fps": item["fps"]}} if item.get("fps") else {})})
+        base = re.sub(r"/v1(beta)?$", "", self.cfg.base_url.rstrip("/"))
+        body = json.dumps({"contents": [{"role": "user", "parts": parts}],
+                           "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.2, "responseMimeType": "application/json",
+                                                **({"thinkingConfig": {"thinkingLevel": self.cfg.reasoning_effort}} if self.cfg.reasoning_effort else {})}}).encode()
+        req = urllib.request.Request(f"{base}/v1beta/models/{model}:generateContent", data=body, method="POST",
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.cfg.api_key}",
+                                              "x-goog-api-key": self.cfg.api_key, "User-Agent": f"rea-video/{__version__}"})
+        with urllib.request.urlopen(req, timeout=self.cfg.timeout) as resp:
+            data = json.loads(resp.read().decode())
+        try:
+            cand = data["candidates"][0]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(f"no answer in VLM response: {str(data)[:160]}") from exc
+        finish = "length" if cand.get("finishReason") == "MAX_TOKENS" else ""
+        text = "".join(p.get("text") or "" for p in (cand.get("content") or {}).get("parts") or [] if not p.get("thought"))
+        if not text.strip():
+            raise TruncatedAnswer("empty VLM answer (cut off at max_tokens)") if finish else ValueError("empty VLM answer")
+        return text, finish
 
     def _post(self, model: str, content: list[dict], max_tokens: int) -> tuple[str, str]:
         """The answer text and its finish_reason ("length" = cut off at max_tokens)."""
@@ -253,7 +323,7 @@ class VLMClient:
             raise TruncatedAnswer("empty VLM answer (cut off at max_tokens)") if finish == "length" else ValueError("empty VLM answer")
         return content, finish
 
-    def _answer(self, model: str, content: list[dict], max_tokens: int) -> dict:
+    def _answer(self, model: str, content: list[dict], max_tokens: int, native: bool = False) -> dict:
         """Ask and parse. An answer cut off at max_tokens (finish_reason "length") is asked again once with a bigger
         budget, up to REA_VLM_MAX_TOKENS: thinking models spend part of the budget reasoning, so a call sized for the
         answer alone can stop mid-JSON. A truncated reply whose JSON still parsed is kept."""
@@ -262,7 +332,7 @@ class VLMClient:
         while True:
             finish = ""
             try:
-                text, finish = self._post(model, content, budget)
+                text, finish = (self._post_native if native else self._post)(model, content, budget)
                 out = parse_json(text)
             except ValueError as exc:
                 cut = isinstance(exc, TruncatedAnswer) or finish == "length"
@@ -283,6 +353,11 @@ class VLMClient:
         request = {"prompt": prompt, "base_url": self.cfg.base_url.rstrip("/"),
                    "models": self.cfg.models, "max_tokens": max_tokens,
                    **({"reasoning_effort": self.cfg.reasoning_effort} if self.cfg.reasoning_effort else {})}
+        has_video = any(mime.startswith("video/") for _, mime in media)
+        if has_video and self.native:  # the clip is seen at another frame rate: another question
+            from .gemini import CLIP_FPS
+
+            request["clip_fps"] = CLIP_FPS
         h = hashlib.sha1(json.dumps(request, sort_keys=True, ensure_ascii=False).encode())
         for p, mime in media:
             h.update(mime.encode())
@@ -299,13 +374,19 @@ class VLMClient:
         if self.gave_up:
             # the reason goes first: callers keep the head of the message, and "skipped" alone hides a bad key or a 500
             raise RuntimeError(f"{self.dead_reason} (VLM skipped: earlier requests failed on every model)")
-        has_video = any(mime.startswith("video/") for _, mime in media)
         part = self.video_part
         swapped = False
 
         def build(video_part: str) -> list[dict]:
             parts = [{"type": video_part, video_part: {"url": _data_uri(p, mime)}} if mime.startswith("video/")
                      else {"type": "image_url", "image_url": {"url": _data_uri(p, mime)}} for p, mime in media]
+            return parts + [{"type": "text", "text": prompt}]
+
+        def with_rate() -> list[dict]:
+            from .gemini import clip_fps
+
+            parts = [{"type": "image_url", "image_url": {"url": _data_uri(p, mime), **({"fps": clip_fps(p)} if mime.startswith("video/") else {})}}
+                     for p, mime in media]
             return parts + [{"type": "text", "text": prompt}]
 
         content = build(part)
@@ -317,7 +398,8 @@ class VLMClient:
             for attempt in range(2):
                 try:
                     t = time.time()
-                    out = self._answer(model, content, max_tokens)
+                    native = has_video and model in self.native
+                    out = self._answer(model, with_rate(), max_tokens, native=True) if native else self._answer(model, content, max_tokens)
                     out["_model"] = model
                     out["_seconds"] = round(time.time() - t, 1)
                     if cached:
@@ -326,7 +408,7 @@ class VLMClient:
                         tmp.replace(cached)
                     with self._lock:  # shots run in a thread pool
                         self.dead_requests = 0
-                        if has_video:
+                        if has_video and not native:
                             self.video_part, self._part_settled = part, True
                         if model in self.models and self.models[0] != model:
                             self.models.remove(model)
@@ -339,6 +421,10 @@ class VLMClient:
                         why = ""
                     last = RuntimeError(f"HTTP {exc.code} {exc.reason}: {why}" if why else f"HTTP {exc.code} {exc.reason}")
                     LOG.warning("VLM %s attempt %d failed: %s", model, attempt + 1, str(last)[:200])
+                    if native and 400 <= exc.code < 500 and exc.code not in (408, 429):  # this clip not taken in Gemini's own form: the usual one
+                        with self._lock:
+                            self.native.discard(model)
+                        continue
                     if exc.code in self.REQUEST_ERRORS:
                         if has_video and not self._part_settled and not swapped:
                             # some endpoints take a clip only as a video_url part: try that form once
@@ -407,6 +493,8 @@ AI 仿定格风格（材质在帧间漂移）与真正的定格动画（同一�
 实拍（或定格）画面如果被 AI 二次加工过，在 ai_edits 里逐个列出：换脸、对口型/改台词、整段风格化重绘、AI 换装、抠像换背景/绿幕、
 加删换物体、美颜瘦脸。依据要写看得到的破绽（脸部边缘、嘴型和下巴不跟、头发与背景交界、光线不一致）。没有就写 []。
 
+<<WHO_ACTS>>
+
 <<PERFORMANCE>>
 
 确定性分析给出的参考信号（可能有误，以画面为准）：
@@ -418,7 +506,7 @@ AI 仿定格风格（材质在帧间漂移）与真正的定格动画（同一�
   "image_source": "ai_image|photo|graphic|screenshot|unknown",
   "evidence": ["具体可见证据，尽量指明位置/时间"],
   "generator_guess": "可能的生成模型或工具（如 Seedance/Kling/Veo/Hailuo/Blender/Remotion/剪映 模板），无法判断写 unknown",
-  "description": "镜头内容：主体、动作、场景、景别、运镜、光线；代码渲染画面写清图形元素是什么（粒子/渐变/图表/卡片/文字/矢量图形）、拼成什么形状、颜色、怎么动（进场方式、流向、变形、镜头推/环绕）、文字和数字组件在哪",
+  "description": "镜头内容：主体、动作（谁做的：画面里的人 / 画外的人）、场景、景别、运镜、光线；代码渲染画面写清图形元素是什么（粒子/渐变/图表/卡片/文字/矢量图形）、拼成什么形状、颜色、怎么动（进场方式、流向、变形、镜头推/环绕）、文字和数字组件在哪",
   "shot_size": "特写|近景|中景|全景|远景",
   "camera_move": "固定|推|拉|摇|移|跟|环绕|手持（参考 hints 里的实测 camera_traj 与 net_zoom_pct；camera_traj 只是线索：人物前后移动、手持晃动和漏检的切镜都会让它误报，和画面对不上时以画面为准）",
   "style": "四维画风与质感关键词：①渲染介质（严格区分：无描边 3D CG 光追硬表面/次表面渲染、真机实拍光学、2.5D 厚涂插画、2D 线稿平涂，严禁把无描边 3D CG 泛化写成二次元插画）②材质微观肌理（如皮肤毛孔、织物经纬、拉丝/磨损金属、水体植被颗粒）③光影反差（如高反差暗调逆光、柔光漫射、硬朗轮廓光）④镜头光学特征（如前景失焦遮挡、大光圈散景光斑 Bokeh、高光辉光溢出 Bloom）",
@@ -527,9 +615,9 @@ from .narrative import ROLE_GUIDE as _ROLE_GUIDE, ROLES as _ROLES  # noqa: E402
 
 WHOLE_PROMPT = WHOLE_PROMPT.replace("<<NARRATIVE_ROLES>>", _ROLE_GUIDE).replace("<<NARRATIVE_ENUM>>", "|".join(_ROLES))
 
-from .performance import GUIDE as _PERF_GUIDE  # noqa: E402
+from .performance import GUIDE as _PERF_GUIDE, WHO_ACTS as _WHO_ACTS  # noqa: E402
 
-SHOT_PROMPT = SHOT_PROMPT.replace("<<SHOT_ASPECTS>>", _aspect_block(video=False)).replace("<<PERFORMANCE>>", _PERF_GUIDE.replace("{", "{{").replace("}", "}}"))
+SHOT_PROMPT = SHOT_PROMPT.replace("<<SHOT_ASPECTS>>", _aspect_block(video=False)).replace("<<PERFORMANCE>>", _PERF_GUIDE.replace("{", "{{").replace("}", "}}")).replace("<<WHO_ACTS>>", _WHO_ACTS)
 WHOLE_PROMPT = WHOLE_PROMPT.replace("<<VIDEO_ASPECTS>>", _aspect_block(video=True))
 
 # An image-only reader (REA_VLM_MEDIA=frames, or "both" after the clip failed) gets one frame sheet per shot in the
@@ -630,9 +718,10 @@ def normalize_shot_result(raw: dict) -> dict:
     clean = {}
     for k in LABELS:
         try:
-            clean[k] = max(0.0, float(probs.get(k, 0.0)))
-        except (TypeError, ValueError):
-            clean[k] = 0.0
+            v = max(0.0, float(probs.get(k, 0.0)))
+        except (TypeError, ValueError, OverflowError):
+            v = 0.0
+        clean[k] = v if math.isfinite(v) else 0.0  # a model's 1e999 is inf, and inf/inf would cache NaN
     total = sum(clean.values()) or 1.0
     raw["label_probs"] = {k: v / total for k, v in clean.items()}
     # the answer is cached, so a wrong type here would break the report on every later run, not only this one
@@ -704,12 +793,22 @@ def _video_reader(cache_dir: Path | None):
     raise ValueError(f"REA_VLM_VIDEO_READER must be agy, claude or gemini, got {name!r}")
 
 
-def make_video_reader(cache_dir: Path | None = None):
-    """A reader that really watches a clip (REA_VLM_VIDEO_READER=agy|gemini), or None.
+def make_video_reader(cache_dir: Path | None = None, backup=None):
+    """A reader that really watches a clip (REA_VLM_VIDEO_READER=agy|gemini), or None. ``backup``: the shot reader, asked
+    when the named one cannot answer (not signed in, not installed) and it watches clips itself.
 
     A gateway can take a clip without error and still hand its model a still; this one is asked what only
     moving pictures show (the camera's path, see camera.py)."""
-    return _video_reader(cache_dir)
+    if backup is None or backup.media == "frames":
+        return _video_reader(cache_dir)
+    from .sight import WithBackup
+
+    try:
+        named = _video_reader(cache_dir)
+    except RuntimeError as exc:  # not installed
+        LOG.warning("%s; %s watches the clips", str(exc)[:120], backup.describe())
+        return backup
+    return WithBackup(named, backup) if named is not None else None
 
 
 def make_client(cache_dir: Path | None = None):

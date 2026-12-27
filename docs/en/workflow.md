@@ -60,7 +60,7 @@ rea-video decompose ref.mp4 -o out/ref --lang en
 rea-video summary out/ref/breakdown.json
 ```
 
-This runs offline. A vision model (VLM) is optional but makes live action / AI / 3D calls more reliable. The simplest setup is a Gemini key:
+This runs offline. An agent that looks at pictures or watches video does the looking itself in step 4. With no agent around, a vision model (VLM) makes live action / AI / 3D calls more reliable. The simplest setup is a Gemini key:
 
 ```bash
 export GEMINI_API_KEY=...
@@ -73,11 +73,12 @@ If subtitles are English only, add `--ocr-lang en`. If they are Japanese or Kore
 
 ## 4. Review and apply
 
-The tool measures pixels, and some labels need someone to look at the frames. An agent that can read images can do this without a VLM:
+The tool measures pixels, and some labels need someone to look at the frames. An agent that looks at pictures or watches video can do this without a VLM:
 
 ```bash
-rea-video review out/ref
-# fill in out/ref/review_answers.json using the tasks and images in out/ref/review_tasks.json
+rea-video sight --by your-name             # once per agent and model: video, or pictures only
+rea-video review out/ref --by your-name    # clips or key frames to match
+# fill in out/ref/review_answers.json using the tasks and the clips or images in out/ref/review_tasks.json
 rea-video apply-review out/ref --by your-name
 rea-video summary out/ref/breakdown.json
 ```

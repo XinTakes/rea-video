@@ -21,7 +21,7 @@
 | 文件 | 内容 |
 |---|---|
 | `VIDEO.md` | 卡片带 `made_mix`（按时长的制作方式占比）、`confidence`、`readers`（工具 / 看图模型 / agent / 人工）、`source.sha256`；正文是结论、讲什么、叙事线、复刻概要、要拿到的真实素材、不确定点、地图 |
-| `video/timeline.md` | `story` 叙事作用 · `seen` 画面 · `act` 表演 · `camera` 运镜 · `overlay` 叠加层 · `made~` 制作方式 · `material~` 素材来源 · `remake` 复刻路线 · `flag` 需要复核 |
+| `video/timeline.md` | `story` 叙事作用 · `seen` 画面 · `act` 表演 · `face` 量出来的表情动作 · `camera` 运镜 · `overlay` 叠加层 · `made~` 制作方式 · `material~` 素材来源 · `remake` 复刻路线 · `flag` 需要复核 |
 | `video/content.md` | 内容与结构、叙事线、台词 |
 | `video/cast.md` | 角色、场景、道具 |
 | `video/sound.md` | 人声、BGM、音效、节拍和来源 |

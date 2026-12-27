@@ -48,6 +48,12 @@ def _ensure_model() -> Path | None:
         tmp.unlink(missing_ok=True)
 
 
+def new_detector():
+    """A YuNet of one's own, or None."""
+    model = _ensure_model() if hasattr(cv2, "FaceDetectorYN") else None
+    return ("yunet", cv2.FaceDetectorYN.create(str(model), "", (320, 320), 0.6, 0.3, 50)) if model else None
+
+
 def _detector():
     global _DET
     if _DET is not None:
@@ -72,9 +78,10 @@ def _detector():
     return _DET
 
 
-def detect(frame: np.ndarray, min_area: float = MIN_AREA) -> list[dict]:
-    """Faces in one BGR frame, largest first: {box: [x, y, w, h] in 0..1, area, score, landmarks: 5x[x, y] in 0..1 | None}."""
-    det = _detector()
+def detect(frame: np.ndarray, min_area: float = MIN_AREA, det=None) -> list[dict]:
+    """Faces in one BGR frame, largest first: {box: [x, y, w, h] in 0..1, area, score, landmarks: 5x[x, y] in 0..1 | None}.
+    ``det``: a detector of the caller's own (one detector cannot serve two threads)."""
+    det = det or _detector()
     if not det:
         return []
     kind, d = det

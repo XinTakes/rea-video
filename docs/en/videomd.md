@@ -21,7 +21,7 @@ For a 3-minute talking-head video, reading through the overview takes about 2k t
 | File | Contents |
 |---|---|
 | `VIDEO.md` | The card has `made_mix` (production methods by share of duration), `confidence`, `readers` (tool / vision model / agent / human) and `source.sha256`. The body has the verdict, what it's about, story line, remake summary, real assets to obtain, uncertain points and the map |
-| `video/timeline.md` | `story` narrative role · `seen` picture · `act` performance · `camera` camera movement · `overlay` overlays · `made~` production method · `material~` material source · `remake` remake route · `flag` needs review |
+| `video/timeline.md` | `story` narrative role · `seen` picture · `act` performance · `face` measured facial movement · `camera` camera movement · `overlay` overlays · `made~` production method · `material~` material source · `remake` remake route · `flag` needs review |
 | `video/content.md` | Content and structure, story line, spoken lines |
 | `video/cast.md` | Characters, scenes, props |
 | `video/sound.md` | Voice, music, sound effects, beat and sources |

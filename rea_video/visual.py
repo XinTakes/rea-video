@@ -56,7 +56,8 @@ def _to_pil(bgr: np.ndarray) -> Image.Image:
     return Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
 
-def shot_sheet(frames: list[np.ndarray], times: list[float], out: Path, n: int = 4, cell_w: int = 240) -> Path | None:
+def shot_sheet(frames: list[np.ndarray], times: list[float], out: Path, n: int = 4, cell_w: int = 240, row: int = 0) -> Path | None:
+    """Frames in time order, left to right; more than ``row`` of them (when given) in two rows."""
     if not frames:
         return None
     idx = np.unique(np.linspace(0, len(frames) - 1, num=min(n, len(frames))).round().astype(int))
@@ -71,9 +72,10 @@ def shot_sheet(frames: list[np.ndarray], times: list[float], out: Path, n: int =
         d.text((4, 2), label, fill=(255, 255, 255), font=font)
         cells.append(im)
     h = max(c.height for c in cells)
-    sheet = Image.new("RGB", (cell_w * len(cells), h), (20, 20, 20))
+    cols = (len(cells) + 1) // 2 if row and len(cells) > row else len(cells)
+    sheet = Image.new("RGB", (cell_w * cols, h * -(-len(cells) // cols)), (20, 20, 20))
     for k, c in enumerate(cells):
-        sheet.paste(c, (k * cell_w, 0))
+        sheet.paste(c, (k % cols * cell_w, k // cols * h))
     out.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out, quality=88)
     return out
