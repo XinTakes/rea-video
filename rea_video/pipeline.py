@@ -100,8 +100,8 @@ def _reader(out: Path):
 
 def whole_readers(client, cache_dir: Path | None = None) -> list:
     """Who reads the whole video, in order: REA_VLM_WHOLE_READER names readers that watch and hear the whole clip
-    (story, who says which line, how it is said), for a shot reader that only sees frames: "agy", "codex" or both,
-    comma-separated, the next one asked when one cannot answer. The shot reader is always last."""
+    (story, who says which line, how it is said), for a shot reader that only sees frames: "agy", "codex", "gemini"
+    (its API, see gemini.py) or several, comma-separated, the next one asked when one cannot answer. The shot reader is always last."""
     readers = []
     for name in dict.fromkeys(os.getenv("REA_VLM_WHOLE_READER", "").lower().replace(" ", "").split(",")):
         try:
@@ -113,6 +113,10 @@ def whole_readers(client, cache_dir: Path | None = None) -> list:
                 from .codex import CodexClient
 
                 readers.append(CodexClient(cache_dir))
+            elif name == "gemini":
+                from .gemini import GeminiListener
+
+                readers.append(GeminiListener(cache_dir=cache_dir))
         except Exception as exc:  # noqa: BLE001  not installed: the next one reads the whole video
             LOG.warning("whole reader %s unavailable (%s); the next one reads the whole video", name, str(exc)[:120])
     return [*readers, client]
@@ -689,7 +693,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         "schema": SCHEMA, "tool": {"name": "rea-video", "version": __version__}, "lang": lang,
         "source": {"path": str(video), "filename": video.name, **_source_hashes(video), "width": info.width,
                    "height": info.height, "fps": round(info.fps, 3), "duration": round(info.duration, 3), "vcodec": info.vcodec,
-                   "aspect_ratio": info.aspect_ratio, "has_audio": info.has_audio, "rotation": info.rotation},
+                   "aspect_ratio": info.aspect_ratio, "sample_aspect_ratio": info.sample_aspect_ratio,
+                   "has_audio": info.has_audio, "rotation": info.rotation},
         "provenance": {k: v for k, v in prov.items() if k != "tags"}, "summary": {},
         "audio": round_floats(audio), "global_layers": round_floats(template), "whole_video_vlm": whole,
         "shots": shot_records, "analysis": {"vlm": vlm_info, "ocr": ocr, "seconds": round(time.time() - t0, 1), "decode_fp": decode_fingerprint()},

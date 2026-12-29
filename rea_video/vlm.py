@@ -196,6 +196,9 @@ def parse_json(text: str) -> dict:
     while pos != -1:
         try:
             found, end = dec.raw_decode(text, pos)
+            if re.match(r'\s*,\s*"[^"\n]+"\s*:', text[end:]):  # its fields go on: one brace too many closed it early
+                text = text[:end - 1] + text[end:]
+                continue
             pos = text.find("{", end)
         except ValueError:
             if re.match(r"\{\s*\"", text[pos:]):

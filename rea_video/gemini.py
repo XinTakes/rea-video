@@ -2,7 +2,8 @@
 
 Set GEMINI_API_KEY (or GOOGLE_API_KEY); the model is REA_GEMINI_MODEL, the address REA_GEMINI_BASE_URL. Gemini watches
 video with its sound, so a clip goes in whole: inline when small, else through the Files API (deleted after the
-answer; an upload that can't be deleted expires on Google's side within 48 hours). Short clips are sampled densely
+answer; an upload that can't be deleted expires on Google's side within 48 hours). Through a gateway a clip always
+goes inline: gateways serve the answers, not the Files API. Short clips are sampled densely
 (videoMetadata.fps), long ones at Gemini's default. Used only when the user asks for a VLM (--vlm): the video leaves
 the machine.
 """
@@ -71,6 +72,17 @@ def _busy_wait(code: int, headers, body: str) -> float | None:
     return min(max(wait, 1.0), MAX_WAIT)
 
 
+def _add_usage(spent: dict, data) -> None:
+    """Add what one answer used to ``spent``: an answer cut off and asked again was paid for too."""
+    used = data.get("usageMetadata") if isinstance(data, dict) else None
+    if not isinstance(used, dict):
+        return
+    total, kept = int(used.get("promptTokenCount") or 0), int(used.get("cachedContentTokenCount") or 0)
+    spent["fresh_input"] += max(0, total - kept)
+    spent["cached_input"] += kept
+    spent["output"] += int(used.get("candidatesTokenCount") or 0) + int(used.get("thoughtsTokenCount") or 0)
+
+
 class GeminiClient:
     """ask_json(prompt, media) like VLMClient; media = [(path, mime)], images and video/mp4 clips."""
     video_ok = True
@@ -79,7 +91,8 @@ class GeminiClient:
     media = "both"  # watches the clip with its sound and reads the key frames
 
     def __init__(self, model: str | None = None, key: str | None = None, timeout: float = 600.0,
-                 cache_dir: Path | None = None):
+                 cache_dir: Path | None = None, rate: bool = True):
+        self.rate = rate  # False: the clip is seen at the model's own frame rate
         self.key = key or api_key()
         if not self.key:
             raise GeminiError("GEMINI_API_KEY is not set")
@@ -124,7 +137,7 @@ class GeminiClient:
         if not self.cache_dir:
             return None
         h = hashlib.sha1(json.dumps({"prompt": prompt, "reader": "gemini", "model": self.model, "max_tokens": max_tokens,
-                                     "fps": CLIP_FPS}, ensure_ascii=False).encode())
+                                     "fps": CLIP_FPS if self.rate else None}, ensure_ascii=False).encode())
         for p, mime in media:
             h.update(mime.encode())
             h.update(hashlib.sha1(Path(p).read_bytes()).digest())
@@ -188,7 +201,8 @@ class GeminiClient:
 
         ceiling = max(max_tokens, max_tokens_ceiling())
         parts, uploaded = [], []
-        inline = sum(Path(p).stat().st_size for p, _ in media) <= INLINE_MAX
+        inline = self.base != API or sum(Path(p).stat().st_size for p, _ in media) <= INLINE_MAX
+        spent = {"fresh_input": 0, "cached_input": 0, "output": 0}
         try:
             for p, mime in media:
                 p = Path(p)
@@ -199,7 +213,7 @@ class GeminiClient:
                     info = self._upload(p, mime)
                     uploaded.append(info["name"])
                     part = {"fileData": {"mimeType": info.get("mimeType") or mime, "fileUri": info["uri"]}}
-                if mime.startswith("video/"):
+                if self.rate and mime.startswith("video/"):
                     fps = clip_fps(p)
                     if fps:
                         part["videoMetadata"] = {"fps": fps}
@@ -210,6 +224,7 @@ class GeminiClient:
                 body = {"contents": [{"role": "user", "parts": parts}],
                         "generationConfig": {"maxOutputTokens": budget, "temperature": 0.2, "responseMimeType": "application/json"}}
                 data = json.loads(self._generate(body))
+                _add_usage(spent, data)
                 cand = (data.get("candidates") or [{}])[0] if isinstance(data, dict) else {}
                 finish = str(cand.get("finishReason") or "") if isinstance(cand, dict) else ""
                 try:
@@ -221,7 +236,12 @@ class GeminiClient:
                 try:
                     if finish == "MAX_TOKENS" and not text.strip():
                         raise TruncatedAnswer("empty Gemini answer (cut off at maxOutputTokens)")
-                    return parse_json(text)
+                    out = parse_json(text)
+                    if isinstance(out, dict) and any(spent.values()):
+                        out["_model"] = f"gemini:{self.model}"
+                        out["_tokens"] = {"input": spent["fresh_input"] + spent["cached_input"], "output": spent["output"]}
+                        out["_usage"] = spent
+                    return out
                 except ValueError as exc:
                     if finish != "MAX_TOKENS":
                         raise
@@ -233,3 +253,34 @@ class GeminiClient:
         finally:
             for name in uploaded:
                 self._delete(name)
+
+
+HEARD = """
+
+另外在 JSON 的最前面加两个字段："heard_sound"（真的听到了声音写 true，否则 false）和 "transcript"（从头到尾听到的每一句原话，逐字，[{"start":0.0,"end":1.2,"text":""}]）。narration.lines 要覆盖 transcript 里的每一句，不能省略。"""
+
+
+class GeminiListener(GeminiClient):
+    """Gemini as the reader that hears the whole video (REA_VLM_WHOLE_READER=gemini). In a long answer it may leave the
+    lines out; writing down first what it heard keeps them. An answer that did not hear a clip with sound is asked for
+    once more, then refused, so it is neither used nor cached. A service that hangs gives way to the next reader."""
+
+    def __init__(self, *args, timeout: float = 240.0, **kwargs):
+        super().__init__(*args, timeout=timeout, **kwargs)
+
+    def _cache_file(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int) -> Path | None:
+        return super()._cache_file(prompt + HEARD, media, max_tokens)
+
+    def _ask(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int) -> dict:
+        from .codex import _has_sound
+
+        for left in (1, 0):
+            out = super()._ask(prompt + HEARD, media, max_tokens)
+            if isinstance(out, dict):
+                heard = out.pop("heard_sound", None) is True
+                said = out.pop("transcript", None)
+                if (heard and (not said or (out.get("narration") or {}).get("lines"))) or not _has_sound(media):
+                    return out
+            if left:
+                LOG.warning("Gemini left out what it heard; asking again")
+        raise GeminiError("the answer left out the sound of the video")

@@ -1,6 +1,6 @@
 """Strip the soundtrack into stems: the original mix, vocals (dry voice / singing) and music.
 
-Backend: UVR MDX-Net "Inst HQ 3" (ONNX, ~67 MB, CPU via onnxruntime). The model predicts the instrumental;
+Backend: UVR MDX-Net "Inst HQ 3" (ONNX, ~67 MB, onnxruntime: the GPU on a Mac, else the CPU). The model predicts the instrumental;
 vocals = mix - instrumental. Weights come from the public UVR model repo on GitHub and are cached in
 $REA_VIDEO_MODELS (default ~/.cache/rea-video/models).
 """
@@ -69,6 +69,12 @@ def _session():
     so = ort.SessionOptions()
     so.intra_op_num_threads = MODEL_THREADS
     so.inter_op_num_threads = 1
+    if "CoreMLExecutionProvider" in ort.get_available_providers():  # several times faster, and leaves the cores to the picture analysis
+        try:
+            return ort.InferenceSession(str(ensure_model()), sess_options=so, providers=[
+                ("CoreMLExecutionProvider", {"ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU"}), "CPUExecutionProvider"])
+        except Exception as e:  # noqa: BLE001  not every macOS version compiles it
+            LOG.info("stem model stays on the CPU: %s", str(e)[:120])
     try:
         return ort.InferenceSession(str(ensure_model()), sess_options=so, providers=["CPUExecutionProvider"])
     except Exception as e:  # corrupted cache (e.g. an older interrupted download): fetch again once
@@ -136,8 +142,9 @@ def _db(x: np.ndarray) -> float:
     return float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9))
 
 
-def extract_stems(path: str | Path, out_dir: str | Path) -> dict:
-    """Write original.wav / vocals.wav / music.wav into out_dir/stems and return a short summary."""
+def extract_stems(path: str | Path, out_dir: str | Path, *, effects: bool = True) -> dict:
+    """Write original.wav / vocals.wav / music.wav into out_dir/stems and return a short summary.
+    ``effects`` False leaves the effects track, by far the slowest part, to a later add_effects()."""
     out = Path(out_dir) / "stems"
     mix = load_stereo(path)
     if mix is None or mix.shape[1] < SR // 2:
@@ -153,6 +160,13 @@ def extract_stems(path: str | Path, out_dir: str | Path) -> dict:
     got = {"ok": True, "model": MODEL_NAME, "original": str(out / "original.wav"), "vocals": str(out / "vocals.wav"),
            "music": str(out / "music.wav"), "level_db": {"mix": round(_db(mix), 1), "vocals": round(_db(voc), 1),
                                                         "music": round(_db(inst), 1)}}
+    if effects:
+        add_effects(got, path, out_dir, inst)
+    return got
+
+
+def add_effects(got: dict, path: str | Path, out_dir: str | Path, inst: np.ndarray | None = None) -> None:
+    """The effects track, added to what extract_stems() returned; music.wav loses the effects that sound over it."""
     # effects get a track of their own (dialogue / music / effects model): the two stems above both carry some
     from .effects import extract_effects
 
@@ -161,8 +175,10 @@ def extract_stems(path: str | Path, out_dir: str | Path) -> dict:
         got["effects"] = fx["effects"]
         got["level_db"]["effects"] = fx["level_db"]
         got["effects_model"] = fx["model"]
-        save_wav(_without_effect_hits(inst, fx["effects"]), out / "music.wav")
-    return got
+        if inst is None:
+            inst = load_stereo(got["music"])
+        if inst is not None:
+            save_wav(_without_effect_hits(inst, fx["effects"]), Path(got["music"]))
 
 
 def _without_effect_hits(inst: np.ndarray, effects_wav: str | Path) -> np.ndarray:

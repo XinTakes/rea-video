@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import contextvars
 import hashlib
+import math
+import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -91,6 +93,45 @@ def fixed_path(shot: dict) -> dict | None:
                           "speed": "", "from": "", "to": ""}], "one_take": True, "path_en": "Static camera, no movement.", "by": "measured"}
 
 
+BIG_ZOOM, BIG_SHIFT, BIG_ROLL = 0.12, 10.0, 5.0  # log scale, % of the frame, degrees: a move the viewer notices
+MANY_BIG, MANY_MOVES = 2, 5
+UNSURE = 0.35  # share of the shot the measure could not tell
+
+
+def many_moves(shot: dict) -> bool:
+    """Whether the shot is better watched than read from a few frames and the measured path: several clear moves one after
+    another (a push-pull in a rhythm), many small ones, or a path the measure could not tell for much of the time. An
+    orbit looks like the last two: near and far things move differently."""
+    path = (shot.get("features") or {}).get("camera_track") or {}
+    segments = path.get("segments") or []
+
+    def big(s: dict) -> bool:
+        return (abs(math.log(max(0.01, s.get("scale") or 1.0))) >= BIG_ZOOM
+                or max(abs(s.get("shift_x_pct") or 0.0), abs(s.get("shift_y_pct") or 0.0)) >= BIG_SHIFT
+                or abs(s.get("roll_deg") or 0.0) >= BIG_ROLL)
+
+    moving = [s for s in segments if set(s.get("moves") or []) - {"static", "unknown"}]
+    total = sum(s["end"] - s["start"] for s in segments)
+    unsure = sum(s["end"] - s["start"] for s in segments if s.get("moves") == ["unknown"])
+    return sum(map(big, moving)) >= MANY_BIG or len(moving) >= MANY_MOVES or (total > 0 and unsure / total >= UNSURE)
+
+
+def close_reader(out: Path):
+    """Who watches the shots with many moves: REA_VLM_CAMERA_READER=gemini, with the model REA_GEMINI_CAMERA_MODEL (default
+    REA_GEMINI_MODEL); None when unset, and the usual reader takes them like any other shot."""
+    if os.getenv("REA_VLM_CAMERA_READER", "").strip().lower() != "gemini":
+        return None
+    from .gemini import GeminiClient, configured
+
+    if not configured():
+        LOG.warning("REA_VLM_CAMERA_READER=gemini needs GEMINI_API_KEY; the usual reader reads the camera")
+        return None
+    shared = os.getenv("REA_VLM_CACHE_DIR", "").strip()
+    # The measured path carries the timing, so the model's own frame rate is enough and costs a third.
+    return GeminiClient(model=os.getenv("REA_GEMINI_CAMERA_MODEL", "").strip() or None, timeout=150.0, rate=False,
+                        cache_dir=Path(shared).expanduser() if shared else Path(out) / "vlm_cache")
+
+
 def _clean(raw: dict, start: float, slow: float = SLOW) -> dict | None:
     segments = []
     for item in raw.get("segments") or []:
@@ -105,7 +146,8 @@ def _clean(raw: dict, start: float, slow: float = SLOW) -> dict | None:
     if not segments:
         return None
     return {"segments": segments, "one_take": bool(raw.get("one_take", True)),
-            "path_en": str(raw.get("path_en") or "").strip(), "by": raw.get("_model", "")}
+            "path_en": str(raw.get("path_en") or "").strip(), "by": raw.get("_model", ""),
+            **{k: raw[k] for k in ("_model", "_tokens", "_usage") if k in raw and str(raw.get("_model")).startswith("gemini:")}}
 
 
 def path_tasks(reader, video: Path, shots: list[dict], out: Path):
@@ -122,13 +164,25 @@ def path_tasks(reader, video: Path, shots: list[dict], out: Path):
                 asked.append(s)
     still_count = sum(1 for s in shots if (s.get("camera_path") or {}).get("by") == "measured")
     errors: list[str] = []
+    close = close_reader(out) if any(many_moves(s) for s in asked) else None
+
+    def ask(shot: dict, question: str, media: list) -> dict:
+        if close is not None and many_moves(shot):
+            try:
+                raw = close.ask_json(question, media)
+                if isinstance(raw, dict) and _clean(raw, 0.0):
+                    return raw
+                raise RuntimeError("no camera path in the answer")
+            except Exception as exc:  # noqa: BLE001  the usual reader reads it instead
+                LOG.warning("camera path of %s: %s could not read it (%s)", shot.get("id"), close.describe(), str(exc)[:120])
+        return reader.ask_json(question, media)
 
     def one(shot: dict) -> None:
         start, end = float(shot["start"]), float(shot["end"])
         tag = hashlib.sha1(f"{video.resolve()}:{start:.3f}:{end:.3f}".encode()).hexdigest()[:10]
         try:
             clip = _slowed(video, start, end, out / "camera" / f"{shot.get('id', tag)}_{tag}.mp4")
-            raw = reader.ask_json(PROMPT.format(slow=SLOW, seconds=(end - start) * SLOW, measured=measured(shot)), [(clip, "video/mp4")])
+            raw = ask(shot, PROMPT.format(slow=SLOW, seconds=(end - start) * SLOW, measured=measured(shot)), [(clip, "video/mp4")])
         except Exception as exc:  # noqa: BLE001  the breakdown goes on without the path
             errors.append(f"{shot.get('id')}: {str(exc)[:160]}")
             return
