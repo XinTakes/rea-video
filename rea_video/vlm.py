@@ -652,14 +652,19 @@ def _sec(v) -> float | None:
     if isinstance(v, bool):
         return None
     if isinstance(v, (int, float)):
-        return float(v) if v == v else None
+        try:
+            sec = float(v)
+        except OverflowError:
+            return None
+        return sec if math.isfinite(sec) else None
     if isinstance(v, str):
         try:
             parts = [float(x) for x in v.strip().rstrip("s").split(":")]
         except ValueError:
             return None
         if 1 <= len(parts) <= 3:
-            return sum(x * 60 ** i for i, x in enumerate(reversed(parts)))
+            sec = sum(x * 60 ** i for i, x in enumerate(reversed(parts)))
+            return sec if math.isfinite(sec) else None
     return None
 
 
@@ -699,6 +704,12 @@ def normalize_whole(raw) -> dict | None:
     for k, sub in (("narration", "lines"), ("music", "segments")):
         if k in w and sub in w[k]:
             w[k] = dict(w[k], **{sub: _items(w[k][sub])})
+    if isinstance(w.get("music"), dict):
+        m = dict(w["music"])
+        for k in ("style", "genre", "mood"):
+            if k in m and m[k] is not None and not isinstance(m[k], str):
+                m[k] = _text(m[k])
+        w["music"] = m
     for k in ("summary", "format", "hook", "ambience", "mix", "style", "overall_production"):
         if k in w and w[k] is not None and not isinstance(w[k], str):
             w[k] = str(w[k])
